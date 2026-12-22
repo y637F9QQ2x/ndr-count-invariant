@@ -138,7 +138,7 @@ def export_json(report: Report) -> Dict[str, Any]:
         "bits": report.bits,
         "interfaces": [{
             "uuid": i.uuid, "version": i.version, "syntax": i.syntax, "va": i.va, "file_offset": i.file_offset,
-            "decoded": i.decoded, "procedures": i.proc_count, "note": i.note,
+            "decoded": i.decoded, "procedures": i.proc_count, "note": i.note, "handlers": list(i.handlers),
         } for i in report.interfaces],
         "findings": [_finding_json(f) for f in report.findings],
         "truncated": report.truncated,

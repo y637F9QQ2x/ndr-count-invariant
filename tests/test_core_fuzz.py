@@ -133,3 +133,42 @@ def test_fuzz_byte_reader_and_correlation():
             pass
         except Exception as exc:  # noqa: BLE001
             raise AssertionError(f"read_correlation raised {type(exc).__name__}: {exc}") from exc
+
+
+def test_fuzz_pointee_walks_and_descriptor_sizes_only_raise_parse_errors():
+    """The member, FC_PP, union-arm, sized-string and 16-byte descriptor decoders, mutated (>= 2000 runs)."""
+    rng = random.Random(404)
+    pp_struct = (bytes([0x16, 0x03, 0x08, 0x00, 0x4B, 0x5C, 0x46, 0x5C, 0, 0, 0, 0, 0x12, 0x00, 0x04, 0x00, 0x5B,
+                        0x08, 0x08, 0x5B]) + fx.carray(8))
+    union = (bytes([0x2A, 0x08, 0x08, 0x00, 0x02, 0x00]) + b"\x01\x00\x00\x00" + b"\x0a\x00" + b"\x02\x00\x00\x00"
+             + b"\x08\x80" + b"\x00\x00" + bytes([0x12, 0x00, 0x02, 0x00]) + fx.carray(8))
+    seeds = [(fx.unicode_string_type(), 4), (fx.spoolsv_like_bogus_array(), 16), (pp_struct, 4), (union, 4),
+             (bytes([0x25, 0x44]) + fx.correlation(fx.FC_ULONG, 8, robust=True), 6),
+             (bytes([0x2B, 0x09]) + fx.correlation16(fx.FC_ULONG, 0) + b"\x02\x00\x08\x00\x00\x00\xff\xff", 16)]
+    decoded = 0
+    for _ in range(ITERATIONS):
+        source, size = rng.choice(seeds)
+        data = mutate(rng, source)
+        if not data:
+            continue
+        corr_size = size if rng.random() < 0.7 else rng.choice((4, 6, 16))
+        decoder = TypeDecoder(memoryview(data), corr_size > 4, corr_size=corr_size)
+        try:
+            result = decoder.decode(0 if rng.random() < 0.7 else rng.randrange(len(data)))
+        except (ParseError, LimitError):
+            continue
+        except Exception as exc:  # noqa: BLE001 - the whole point is that nothing else escapes
+            raise AssertionError(f"decode raised {type(exc).__name__}: {exc}") from exc
+        decoded += 1
+        assert result is not None and decoder.records <= errors.MAX_TYPES
+        assert len(decoder.incomplete_pointees) <= decoder.records + len(data)
+    assert decoded > 0
+
+
+def test_fuzz_analyze_with_pointee_walks_never_escapes():
+    rng = random.Random(505)
+    originals = [fx.build_pe([(fx.unicode_string_type(), [fx.proc([0])])]),
+                 fx.build_pe([(fx.spoolsv_like_bogus_array(), [fx.proc([0], extensions=bytes([0x41]) + bytes(7))])])]
+    for _ in range(ITERATIONS // 5):
+        report = analyze_bytes(mutate(rng, rng.choice(originals)))
+        assert report.format in ("pe", "unknown") and len(report.findings) <= errors.MAX_FINDINGS

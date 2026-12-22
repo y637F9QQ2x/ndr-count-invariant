@@ -64,3 +64,13 @@ def test_unknown_correlation_kinds_are_not_client_settable():
     for kind in ("constant", "unknown-0xf0", "unknown-0x30"):
         assert not Correlation(kind, "FC_ULONG", "none", 0).client_settable
 
+
+
+def test_correlation_describe_names_a_parameter_and_a_range():
+    from ndr_count_invariant.core.model import Correlation
+
+    corr = Correlation("top-level", "FC_ULONG", "FC_DIV_2", 16)
+    assert corr.is_top_level and corr.describe() == "top-level field FC_ULONG at offset 16 FC_DIV_2"
+    assert corr.describe(2) == "top-level field FC_ULONG at offset 16 (param 2) FC_DIV_2"
+    ranged = Correlation("normal", "FC_ULONG", "none", 4, True, 0, 1000)
+    assert not ranged.is_top_level and ranged.describe() == "normal field FC_ULONG at offset 4 (range 0 to 1000)"

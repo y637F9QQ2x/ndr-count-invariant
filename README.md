@@ -1,21 +1,24 @@
 # NDR Count-Invariant Checker
 
-A Binary Ninja plugin that reads the Microsoft NDR (MIDL `-Oicf`) format strings embedded in Windows RPC,
-DCOM and WinRT servers and flags the count and size safety invariants that the NDR unmarshalling bug class
-turns on.
+A Binary Ninja plugin that reads the Microsoft NDR (MIDL `-Oicf`) format strings embedded in Windows RPC
+servers and flags the count and size safety invariants that the NDR unmarshalling bug class turns on.
 
 The NDR engine marshals parameters by running two byte programs the MIDL compiler emits: the procedure
 format string (`__MIDL_ProcFormatString`) and the type format string (`TypeFormatString`), reached through
 the `RPC_SERVER_INTERFACE` to `MIDL_SERVER_INFO` to `MIDL_STUB_DESC` pointer chain. This plugin follows that
-chain from the raw PE bytes, decodes the procedures and the type graph their parameters root, and for every
-conformant or varying array and every conformant or complex structure it reports where an attacker-settable
-count or length can drive an unsafe allocation or copy. The core needs no Binary Ninja analysis: it parses
+chain from the raw PE bytes, decodes the procedures and the type graph their parameters root (including the
+pointees of structure members, pointer layouts and union arms), and for the conformant and varying arrays,
+sized conformant strings and counted structures it reaches it reports where an attacker-settable count or
+length can drive an unsafe allocation or copy. The core needs no Binary Ninja analysis: it parses
 the PE file directly, so it can also run over a whole directory of binaries from the orchestrator.
 
 ## What it checks
 
 For each array or counted structure it reads the conformance correlation (the element count), the variance
-correlation (the transmitted length) and the element size, then reports three invariants:
+correlation (the transmitted length) and the element size, then reports three invariants. A counted structure
+and the array it embeds share one correlation, so the finding is reported once, on the array, and its detail
+names the enclosing structure. A top-level correlation also names the procedure parameter it reads, for
+example `(param 2)`.
 
 - **offset-mismatch**: the allocation count and the transmitted length are driven by different
   client-settable fields (the allocation and the copy bound can disagree).
@@ -67,15 +70,28 @@ Under `Settings > NDR Count-Invariant Checker`:
 
 - NDR20 (`-Oicf`) interfaces are decoded; NDR64 interfaces are detected from their transfer syntax and
   reported as not decoded, because Microsoft does not publicly document the NDR64 format tables.
+- Interfaces are anchored on `RPC_SERVER_INTERFACE` / `RPC_CLIENT_INTERFACE` structures of the exact size
+  (0x60 bytes in 64-bit images, 0x44 in 32-bit ones). An RPC client interface (no server dispatch table) is
+  listed with a note and not analysed, since it is not a server-side unmarshalling surface. COM and WinRT
+  proxy-stub interfaces (reached through `ProxyFileInfo`) are not located.
+- The JSON export lists each interface's server routine addresses (`handlers`, one per procedure number, 0
+  where unreadable) as preferred-base virtual addresses.
 - The locator follows preferred-base virtual addresses as stored in the linked image. A binary whose
   relocations have already been applied at a different base is handled through the section table; an image
   with no interface signature in a data section yields no interfaces.
 - The size-multiply-wrap check reports the attack surface (any client-settable count with a multi-byte
   element), not a proven overflow: a server may still bound the count at runtime. Findings are ranked by
   severity and element size.
-- Correlation descriptors are read in the classic 4-byte layout or the 6-byte new-correlation layout
-  according to the procedure extension flags; a stripped interface whose procedures do not decode falls back
-  to a best-effort scan of the type format string.
+- Correlation descriptors are read in the classic 4-byte layout, the 6-byte new-correlation layout, or the
+  16-byte layout with a range (when the procedures also set the range-on-conformance flag), according to the
+  procedure extension flags; a range is shown in the finding detail but does not suppress a finding. A
+  stripped interface whose procedures do not decode falls back to a best-effort scan of the type format
+  string.
+- A member, pointer-layout or union-arm description that cannot be decoded is noted as a warning; the types
+  it would reach are not checked. Each finding is attributed to the first procedure and parameter that
+  reached its type.
+- When a view is longer than the 2 GiB read cap, only its first 2 GiB are analysed and the report warns how
+  many bytes were left out.
 
 ## Prior art
 

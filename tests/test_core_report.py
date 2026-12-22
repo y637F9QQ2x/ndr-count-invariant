@@ -87,3 +87,10 @@ def test_export_json_round_trips():
     assert set(data["findings"][0]) == {"invariant", "severity", "interface", "proc", "param", "type_fc",
                                         "type_offset", "element_size", "detail"}
     assert "stats" in data and data["truncated"] is False
+
+
+def test_export_json_interfaces_carry_server_routine_addresses():
+    interface = Interface("u", "1.0", "NDR20", 0x1000, 0, True, 2, "", handlers=(0x140005000, 0))
+    data = export_json(Report("pe", 64, interfaces=(interface,)))
+    assert data["interfaces"][0]["handlers"] == [0x140005000, 0]
+    assert export_json(_report())["interfaces"][0]["handlers"] == []

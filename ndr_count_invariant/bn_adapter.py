@@ -7,7 +7,7 @@ from the view's Raw view (``bv.file.raw``), not the mapped address space.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, List, Optional
 
 import binaryninja as bn
 
@@ -66,12 +66,19 @@ def file_name(bv) -> str:
     return name.replace("\\", "/").rsplit("/", 1)[-1] or "view"
 
 
-def _read_all(view, max_bytes: int) -> bytes:
+def _read_all(view, max_bytes: int, notes: Optional[List[str]] = None) -> bytes:
     start = int(getattr(view, "start", 0))
     end = int(getattr(view, "end", start))
     length = max(0, min(end - start, max_bytes))
     if length <= 0:
         return b""
+    if end - start > max_bytes:  # never truncate silently: say how much was left out
+        message = (f"the view is {end - start} bytes, longer than the {max_bytes}-byte read cap; only its first "
+                   f"{max_bytes} bytes were analysed, so at least {end - start - max_bytes} bytes were not analysed")
+        if notes is None:
+            log("warn", message)
+        elif message not in notes:
+            notes.append(message)
     try:
         return bytes(view.read(start, length) or b"")
     except Exception as exc:  # an API difference must not break the command
@@ -79,16 +86,20 @@ def _read_all(view, max_bytes: int) -> bytes:
         return b""
 
 
-def image_bytes(bv, max_bytes: int = MAX_IMAGE_BYTES) -> bytes:
-    """The on-disk PE bytes of ``bv``: its Raw view when present, else the view's own bytes."""
+def image_bytes(bv, max_bytes: int = MAX_IMAGE_BYTES, notes: Optional[List[str]] = None) -> bytes:
+    """The on-disk PE bytes of ``bv``: its Raw view when present, else the view's own bytes.
+
+    A view longer than ``max_bytes`` is read up to the cap; the cut is appended to
+    ``notes`` (for the report) or, without ``notes``, logged as a warning.
+    """
     raw_view = getattr(getattr(bv, "file", None), "raw", None)
     if raw_view is not None:
-        data = _read_all(raw_view, max_bytes)
+        data = _read_all(raw_view, max_bytes, notes)
         if data[:2] == b"MZ":
             return data
         if data:
             return data
-    return _read_all(bv, max_bytes)
+    return _read_all(bv, max_bytes, notes)
 
 
 class _UndoState:

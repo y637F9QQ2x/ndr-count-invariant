@@ -10,7 +10,7 @@ import functools
 import json
 import threading
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional, Set, Tuple
 
@@ -151,9 +151,12 @@ class _Task(bn.BackgroundTaskThread):
 
     def _analyze(self):
         self._progress("Reading the view")
-        data = adapter.image_bytes(self.bv)
+        notes: list = []
+        data = adapter.image_bytes(self.bv, notes=notes)
         self._progress("Checking NDR invariants")
         self.report = analyze_bytes(data, self.options.analysis_options(), should_cancel=self._cancelled)
+        if notes:  # a read cap is reported with the analysis, never dropped silently
+            self.report = replace(self.report, warnings=tuple(notes) + tuple(self.report.warnings))
         for warning in self.report.warnings:
             adapter.log("warn", warning)
         return self.report

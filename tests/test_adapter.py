@@ -109,3 +109,21 @@ def test_comment_counts_are_per_interface_not_per_uuid():
     second_comment = bv.get_comment_at(second.va)
     assert f": {len(report.findings)} potential" in first_comment
     assert ": 0 potential" in second_comment
+
+
+def test_image_bytes_cap_is_reported_not_silent():
+    pe = fx.simple_image()
+    bv = bn.BinaryView(b"\x00" * 8, raw=pe)
+    notes = []
+    data = adapter.image_bytes(bv, max_bytes=0x100, notes=notes)
+    assert len(data) == 0x100 and len(notes) == 1
+    assert f"at least {len(pe) - 0x100} bytes were not analysed" in notes[0]
+    adapter.image_bytes(bv, max_bytes=0x100, notes=notes)
+    assert len(notes) == 1  # the same cut is noted once
+    # Without a notes list the cut is logged as a warning instead.
+    adapter.image_bytes(bv, max_bytes=0x100)
+    assert any(level == "warn" and "read cap" in text for level, text, _logger in bn.LOG)
+    # A view within the cap adds nothing.
+    quiet = []
+    adapter.image_bytes(bv, notes=quiet)
+    assert quiet == []

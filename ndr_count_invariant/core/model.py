@@ -38,7 +38,9 @@ class Correlation:
     the describing field; ``operator`` is the arithmetic applied (``none``,
     ``FC_DIV_2`` ...); ``offset`` is the signed relative offset to the describing
     field, or, for a constant correlation, the constant itself; ``robust`` tells
-    whether it was read in the 6-byte new-correlation layout.
+    whether it was read in the 6-byte new-correlation layout (or the 16-byte
+    layout with a range).  ``range_min``/``range_max`` hold a valid range from a
+    16-byte descriptor (``None`` when there is none).
     """
 
     kind: str
@@ -46,6 +48,8 @@ class Correlation:
     operator: str
     offset: int
     robust: bool = False
+    range_min: Optional[int] = None
+    range_max: Optional[int] = None
 
     @property
     def is_constant(self) -> bool:
@@ -60,11 +64,19 @@ class Correlation:
         """
         return self.kind in _FIELD_DRIVEN_KINDS
 
-    def describe(self) -> str:
+    @property
+    def is_top_level(self) -> bool:
+        """The describing field is a procedure parameter (its offset is a stack offset)."""
+        return self.kind in ("top-level", "top-level-multid")
+
+    def describe(self, param: Optional[int] = None) -> str:
+        """A one-line description; ``param`` names the procedure parameter a top-level correlation reads."""
         if self.is_constant:
             return f"constant {self.offset}"
         op = "" if self.operator == "none" else f" {self.operator}"
-        return f"{self.kind} field {self.value_fc} at offset {self.offset}{op}"
+        where = f" (param {param})" if param is not None else ""
+        bound = "" if self.range_min is None else f" (range {self.range_min} to {self.range_max})"
+        return f"{self.kind} field {self.value_fc} at offset {self.offset}{where}{op}{bound}"
 
 
 @dataclass(frozen=True)
@@ -107,6 +119,8 @@ class StructType:
     conformance: Optional[Correlation]
     variance: Optional[Correlation]
     element_size: int = 0
+    #: Type offset of the embedded conformant/varying array description (-1 when there is none).
+    array_offset: int = -1
 
 
 @dataclass(frozen=True)
@@ -120,6 +134,8 @@ class ProcParam:
     is_simple_ref: bool
     type_offset: int
     type_fc: str = ""
+    #: The parameter's stack offset (what a top-level correlation's offset refers to); -1 when unknown.
+    stack_offset: int = -1
 
 
 @dataclass(frozen=True)
@@ -131,6 +147,8 @@ class Procedure:
     offset: int
     params: Tuple[ProcParam, ...] = ()
     has_new_corr: bool = False
+    #: INTERPRETER_OPT_FLAGS2 HasRangeOnConformance: with ``has_new_corr``, descriptors are 16 bytes.
+    has_range_on_conformance: bool = False
 
 
 @dataclass(frozen=True)
@@ -150,6 +168,8 @@ class Interface:
     decoded: bool
     proc_count: int = 0
     note: str = ""
+    #: Server routine address per procedure number from MIDL_SERVER_INFO.DispatchTable (0 when unreadable).
+    handlers: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

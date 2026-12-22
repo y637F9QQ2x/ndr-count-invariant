@@ -289,3 +289,81 @@ def test_the_per_analysis_procedure_budget_is_noted(monkeypatch):
     assert report.stats["procedures"] == 1
     assert any("budget of 1 procedures" in w and "at least 1 of its 2" in w for w in report.warnings)
 
+
+
+# --- reviewed improvements (2026-12-23) -----------------------------------------------------------------------
+
+
+def _robust_ext(flags2: int) -> bytes:
+    return bytes([flags2]) + bytes(7)
+
+
+def test_range_on_conformance_switches_the_interface_to_sixteen_byte_descriptors():
+    image = fx.build_pe([(fx.spoolsv_like_bogus_array(), [fx.proc([0], extensions=_robust_ext(0x41))])])
+    report = analyze_bytes(image)
+    assert report.findings and not any("FC_ZERO" in f.detail for f in report.findings)
+    wraps = [f for f in report.findings if f.invariant == "size-multiply-wrap"]
+    assert len(wraps) == 1 and wraps[0].severity == "high" and "FC_ULONG at offset -8" in wraps[0].detail
+    assert not any(f.invariant in ("offset-mismatch", "client-length-bound") for f in report.findings)
+
+
+def test_without_range_on_conformance_the_six_byte_layout_still_applies():
+    report = analyze_bytes(fx.simple_image(is64=True, robust=True))
+    assert {"size-multiply-wrap", "offset-mismatch", "client-length-bound"} <= {f.invariant for f in report.findings}
+
+
+def test_a_counted_struct_and_its_array_are_reported_once():
+    report = analyze_bytes(fx.build_pe([(fx.conformant_struct(fx.carray(element_size=2)), [fx.proc([0])])]))
+    assert [f.type_fc for f in report.findings] == ["FC_CARRAY"]
+    assert "(embedded in FC_CSTRUCT at type offset 0x0)" in report.findings[0].detail
+    bogus = analyze_bytes(fx.build_pe([(fx.bogus_struct(fx.cvarray(4, 0, 4)), [fx.proc([0])])]))
+    assert {f.type_fc for f in bogus.findings} == {"FC_CVARRAY"}
+    assert len(bogus.findings) == 3 and all("embedded in FC_BOGUS_STRUCT" in f.detail for f in bogus.findings)
+
+
+def test_simple_image_reports_each_correlation_once():
+    report = analyze_bytes(fx.simple_image(is64=True))
+    assert not any(f.type_fc == "FC_CSTRUCT" for f in report.findings)
+    assert len({(f.invariant, f.type_offset) for f in report.findings}) == len(report.findings)
+
+
+def test_a_struct_whose_array_did_not_decode_still_reports_through_the_struct():
+    # A bogus struct with no conformant array has no array_offset, so nothing is suppressed for it.
+    from ndr_count_invariant.core.model import Correlation, StructType
+    from ndr_count_invariant.core.invariants import struct_findings
+
+    record = StructType("FC_BOGUS_STRUCT", 0, 0x10, Correlation("normal", "FC_ULONG", "none", 0), None, 8)
+    assert record.array_offset == -1 and struct_findings(record)
+
+
+def test_a_top_level_correlation_names_its_parameter():
+    count_then_array = fx._proc([(fx.IN_PARAM | fx.BASETYPE, 8, fx.FC_LONG), (fx.IN_PARAM | fx.SIMPLE_REF, 16, 0)])
+    type_fs = fx.carray(element_size=8, conf_offset=8, corr_type=0x20)
+    report = analyze_bytes(fx.build_pe([(type_fs, [count_then_array])]))
+    wraps = [f for f in report.findings if f.invariant == "size-multiply-wrap"]
+    assert wraps and "top-level field FC_ULONG at offset 8 (param 0)" in wraps[0].detail
+    # A top-level offset no parameter sits at keeps the plain text.
+    report = analyze_bytes(fx.build_pe([(fx.carray(8, conf_offset=40, corr_type=0x20), [count_then_array])]))
+    assert all("(param" not in f.detail for f in report.findings)
+
+
+def test_pointees_inside_structs_are_analysed():
+    report = analyze_bytes(fx.build_pe([(fx.unicode_string_type(), [fx.proc([0])])]))
+    invariants = {(f.invariant, f.type_fc) for f in report.findings}
+    assert ("offset-mismatch", "FC_CVARRAY") in invariants and ("client-length-bound", "FC_CVARRAY") in invariants
+    assert all(f.param_index == 0 for f in report.findings)
+
+
+def test_an_undecodable_pointee_layout_is_noted():
+    tfs = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<hh", 0, 0) + bytes([0xEE])
+    report = analyze_bytes(fx.build_pe([(tfs, [fx.proc([0])])]))
+    assert any("union-arm descriptions of 1 type(s)" in w and "were not checked" in w for w in report.warnings)
+
+
+def test_interfaces_carry_their_server_routine_addresses():
+    blob = fx._Blob(fx.IMAGE_BASE_64)
+    fx.build_interface(blob, fx.carray(8), [fx.proc([0]), fx.proc([0])], True,
+                       routines=[0x140005000, 0x140005100])
+    report = analyze_bytes(fx._dos_and_headers(True, bytes(blob.buf)))
+    assert report.interfaces[0].handlers == (0x140005000, 0x140005100)
+    assert analyze_bytes(fx.simple_image()).interfaces[0].handlers == ()

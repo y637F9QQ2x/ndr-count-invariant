@@ -100,3 +100,14 @@ def test_show_report_setting_matches_the_commands_that_show_one(tmp_path):
     line = " ".join(readme.split("`ndr_count_invariant.showReport`", 1)[1].split("\n\n", 1)[0].split())
     assert "after a command" not in line and "Export Findings... writes its JSON file and shows no report" in line
 
+
+
+def test_a_read_cap_hit_becomes_the_first_report_warning(monkeypatch):
+    from ndr_count_invariant import bn_adapter as adapter
+
+    real = adapter.image_bytes
+    monkeypatch.setattr(adapter, "image_bytes", lambda bv, notes=None: real(bv, max_bytes=0x200, notes=notes))
+    task = AnalyzeTask(_view(), Options(scan_fallback=True, show_report=False))
+    task.start()
+    assert task.completed and "read cap" in task.report.warnings[0]
+    assert any(level == "warn" and "read cap" in text for level, text, _logger in bn.LOG)

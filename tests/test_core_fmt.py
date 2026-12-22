@@ -355,3 +355,219 @@ def test_decoder_limit_and_tick(monkeypatch):
         decoder.decode(0)
     assert decoder._seen == {}  # nothing left half-decoded
 
+
+
+# --- 16-byte correlation descriptors (HasRangeOnConformance) ----------------------------------------------
+
+
+def test_read_correlation_sixteen_byte_layout_with_and_without_a_range():
+    reader = ByteReader(memoryview(fx.correlation16(fx.FC_ULONG, -8, valid=1, low=0, high=1000) + b"\xaa"))
+    corr = read_correlation(reader, robust=True, size=16)
+    assert reader.pos == 16 and corr.robust and corr.offset == -8 and corr.value_fc == "FC_ULONG"
+    assert (corr.range_min, corr.range_max) == (0, 1000) and "(range 0 to 1000)" in corr.describe()
+    reader = ByteReader(memoryview(fx.correlation16(fx.FC_ULONG, 4)))
+    corr = read_correlation(reader, robust=True, size=16)
+    assert reader.pos == 16 and corr.range_min is None and corr.range_max is None
+    assert fmt.corr_size_for(False, True) == 4 and fmt.corr_size_for(True) == 6 and fmt.corr_size_for(True, True) == 16
+
+
+def test_sixteen_byte_descriptors_are_not_misread_as_fc_zero():
+    tfs = fx.spoolsv_like_bogus_array()
+    array = TypeDecoder(memoryview(tfs), True, corr_size=16).decode(0)
+    assert array.conformance.value_fc == "FC_ULONG" and array.conformance.offset == -8
+    assert array.variance is None and array.element_size == 8
+    # Read with the 6-byte layout the zero range tail becomes a bogus "normal FC_ZERO at offset 0" variance.
+    misread = TypeDecoder(memoryview(tfs), True, corr_size=6).decode(0)
+    assert misread.variance is not None and misread.variance.value_fc == "FC_ZERO"
+
+
+def test_an_unknown_corr_size_falls_back_to_the_robust_flag():
+    assert TypeDecoder(memoryview(b"\x08"), True, corr_size=5).corr_size == 6
+    assert TypeDecoder(memoryview(b"\x08"), False).corr_size == 4
+
+
+def test_decode_proc_reads_range_on_conformance_and_stack_offsets():
+    one = fx._proc([(fx.IN_PARAM | fx.BASETYPE, 8, fx.FC_LONG), (fx.IN_PARAM | fx.SIMPLE_REF, 16, 0x20)],
+                   extensions=bytes([0x41]) + bytes(7))
+    proc = decode_proc(memoryview(one), 0, is64=True)
+    assert proc.has_new_corr and proc.has_range_on_conformance
+    assert [p.stack_offset for p in proc.params] == [8, 16]
+
+
+# --- sized conformant strings ------------------------------------------------------------------------------
+
+
+def test_sized_conformant_strings_decode_as_counted_arrays():
+    wide = bytes([0x25, fmt.FC_STRING_SIZED]) + fx.correlation(fx.FC_ULONG, 16, corr_type=0x20)
+    array = _decode(wide)
+    assert isinstance(array, ArrayType) and array.fc == "FC_C_WSTRING" and array.element_size == 2
+    assert array.element_fc == "FC_WCHAR" and array.conformance.kind == "top-level" and array.variance is None
+    narrow = _decode(bytes([0x22, fmt.FC_STRING_SIZED]) + fx.correlation(fx.FC_ULONG, 8))
+    assert narrow.fc == "FC_C_CSTRING" and narrow.element_size == 1
+    # Without FC_STRING_SIZED the string is unsized (terminated), not a counted array.
+    assert isinstance(_decode(bytes([0x25, fx.FC_PAD])), SimpleType)
+
+
+# --- embedded pointees: complex-struct members, FC_PP layouts and union arms -------------------------------
+
+
+def test_bogus_struct_pointer_layout_reaches_the_buffer_array():
+    tfs = fx.unicode_string_type()
+    decoder = TypeDecoder(memoryview(tfs), False)
+    result = decoder.decode(0)
+    assert isinstance(result, StructType) and result.conformance is None and result.array_offset == -1
+    arrays = [r for r in decoder.counted if isinstance(r, ArrayType)]
+    assert len(arrays) == 1 and arrays[0].fc == "FC_CVARRAY" and arrays[0].element_size == 2
+    assert arrays[0].conformance.offset == 2 and arrays[0].variance.offset == 0
+    assert decoder.incomplete_pointees == []
+
+
+def test_bogus_struct_embedded_complex_members_are_followed():
+    inner = fx.carray(element_size=8, conf_offset=4)
+    members = bytes([fx.FC_LONG, 0x4C, 0x00]) + struct.pack("<h", 2 + 1) + bytes([fx.FC_END])  # -> after FC_END
+    tfs = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<hh", 0, 0) + members + inner
+    decoder = TypeDecoder(memoryview(tfs), False)
+    decoder.decode(0)
+    assert {(r.fc, r.offset) for r in decoder.counted if isinstance(r, ArrayType)} == {("FC_CARRAY", 14)}
+
+
+def test_a_malformed_member_layout_is_recorded_not_fatal():
+    tfs = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<hh", 0, 0) + bytes([0xEE])
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), StructType) and decoder.incomplete_pointees == [0]
+
+
+def test_a_pointer_layout_entry_that_is_not_a_pointer_stops_the_walk():
+    members = bytes([fmt.FC_POINTER, fmt.FC_POINTER, fx.FC_END, fx.FC_PAD])
+    layout = bytes([fx.FC_LONG, 0x00, 0x00, 0x00]) + bytes([0x12, 0x00]) + struct.pack("<h", 2) + fx.carray(8)
+    tfs = (bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<hh", 0, 2 + len(members))
+           + members + layout)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    decoder.decode(0)
+    assert decoder.incomplete_pointees == [0] and not [r for r in decoder.counted if isinstance(r, ArrayType)]
+
+
+def _pp_no_repeat(target_delta: int) -> bytes:
+    """``FC_PP FC_PAD FC_NO_REPEAT FC_PAD mem buf <FC_UP 00 offset> FC_END``; ``target_delta`` from the offset field."""
+    return (bytes([fmt.FC_PP, fx.FC_PAD, fmt.FC_NO_REPEAT, fx.FC_PAD]) + struct.pack("<HH", 0, 0)
+            + bytes([0x12, 0x00]) + struct.pack("<h", target_delta) + bytes([fx.FC_END]))
+
+
+def test_pointer_struct_pp_layout_is_followed():
+    # FC_PSTRUCT: header(4) | pointer layout(13) | members FC_LONG FC_LONG FC_END | the pointee array.
+    members = bytes([fx.FC_LONG, fx.FC_LONG, fx.FC_END])
+    field_at = 4 + 10  # the pointer description's offset field inside the layout
+    array_at = 4 + 13 + len(members)
+    tfs = bytes([0x16, 0x03]) + struct.pack("<H", 8) + _pp_no_repeat(array_at - field_at) + members + fx.carray(8)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), StructType)
+    assert [r.offset for r in decoder.counted if isinstance(r, ArrayType)] == [array_at]
+
+
+def test_conformant_pointer_struct_pp_layout_is_followed():
+    # FC_CPSTRUCT: header(4) array offset(2) | pointer layout(13) | members | its conformant array | the pointee.
+    members = bytes([fx.FC_LONG, fx.FC_END])
+    own_array_at = 6 + 13 + len(members)
+    pointee_at = own_array_at + len(fx.carray(2))
+    field_at = 6 + 10
+    tfs = (bytes([0x18, 0x03]) + struct.pack("<H", 8) + struct.pack("<h", own_array_at - 4)
+           + _pp_no_repeat(pointee_at - field_at) + members + fx.carray(2) + fx.carray(8, conf_offset=12))
+    decoder = TypeDecoder(memoryview(tfs), False)
+    struct_record = decoder.decode(0)
+    assert struct_record.array_offset == own_array_at and struct_record.element_size == 2
+    assert {r.offset for r in decoder.counted if isinstance(r, ArrayType)} == {own_array_at, pointee_at}
+    assert decoder.enclosing == {own_array_at: ("FC_CPSTRUCT", 0)}
+
+
+@pytest.mark.parametrize("repeat", ["fixed", "variable"])
+def test_array_pp_repeat_layouts_are_followed_and_the_element_is_read_after_them(repeat):
+    head = bytes([fx.FC_CARRAY, 0x07]) + struct.pack("<H", 8) + fx.correlation(fx.FC_ULONG, 0)
+    if repeat == "fixed":
+        entry = bytes([fmt.FC_FIXED_REPEAT, fx.FC_PAD]) + struct.pack("<HHHH", 2, 8, 0, 1)
+    else:
+        entry = bytes([fmt.FC_VARIABLE_REPEAT, 0x49]) + struct.pack("<HHH", 8, 0, 1)
+    pp_head = bytes([fmt.FC_PP, fx.FC_PAD]) + entry + struct.pack("<HH", 0, 0)
+    field_at = len(head) + len(pp_head) + 2
+    tail = bytes([fx.FC_END, fx.FC_HYPER, fx.FC_END])
+    pointee_at = field_at + 2 + len(tail)
+    tfs = head + pp_head + bytes([0x12, 0x00]) + struct.pack("<h", pointee_at - field_at) + tail + fx.carray(4)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    array = decoder.decode(0)
+    assert array.element_fc == "FC_HYPER" and array.element_size == 8
+    assert pointee_at in {r.offset for r in decoder.counted if isinstance(r, ArrayType)}
+
+
+def test_a_malformed_pp_layout_is_recorded_and_the_array_kept():
+    tfs = (bytes([fx.FC_CARRAY, 0x07]) + struct.pack("<H", 8) + fx.correlation(fx.FC_ULONG, 0)
+           + bytes([fmt.FC_PP, fx.FC_PAD, 0x77]))
+    decoder = TypeDecoder(memoryview(tfs), False)
+    array = decoder.decode(0)
+    assert array.element_size == 8 and array.element_fc == "" and decoder.incomplete_pointees == [0]
+
+
+def test_bogus_array_of_pointers_follows_each_pointee():
+    head = (bytes([fx.FC_BOGUS_ARRAY, 0x07]) + struct.pack("<H", 0) + fx.correlation(fx.FC_ULONG, 0)
+            + b"\xff\xff\xff\xff")
+    field_at = len(head) + 2
+    tfs = head + bytes([0x12, 0x00]) + struct.pack("<h", 2 + 1) + bytes([fx.FC_END]) + fx.carray(8)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    array = decoder.decode(0)
+    assert array.element_fc == "FC_UP" and (field_at + 3) in {r.offset for r in decoder.counted}
+
+
+def _arms(arm_target_delta_from: int, target: int) -> bytes:
+    return struct.pack("<h", target - arm_target_delta_from)
+
+
+def test_encapsulated_union_arms_are_followed():
+    # 2a switch memsize<2> arms<2> | case 1 -> pointer | case 2 -> inline FC_LONG | default: empty | pointer | array
+    head = bytes([0x2A, 0x08]) + struct.pack("<HH", 8, 2)
+    arm1_field = len(head) + 4
+    arm2_field = arm1_field + 2 + 4
+    default_field = arm2_field + 2
+    pointer_at = default_field + 2
+    array_at = pointer_at + 4
+    tfs = (head + struct.pack("<I", 1) + _arms(arm1_field, pointer_at)
+           + struct.pack("<I", 2) + bytes([fx.FC_LONG, 0x80]) + struct.pack("<H", 0)
+           + bytes([0x12, 0x00]) + struct.pack("<h", array_at - (pointer_at + 2)) + fx.carray(8))
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), SimpleType)
+    assert [r.offset for r in decoder.counted] == [array_at] and decoder.incomplete_pointees == []
+
+
+@pytest.mark.parametrize("corr_size", [4, 6, 16])
+def test_non_encapsulated_union_reads_its_switch_descriptor_and_arms(corr_size):
+    descriptor = {4: fx.correlation(fx.FC_ULONG, 0), 6: fx.correlation(fx.FC_ULONG, 0, robust=True),
+                  16: fx.correlation16(fx.FC_ULONG, 0)}[corr_size]
+    head = bytes([0x2B, 0x09]) + descriptor
+    field = len(head)
+    arms_at = field + 2
+    arm_field = arms_at + 4 + 4
+    array_at = arm_field + 2 + 2
+    tfs = (head + struct.pack("<h", arms_at - field) + struct.pack("<HH", 8, 1) + struct.pack("<I", 7)
+           + struct.pack("<h", array_at - arm_field) + struct.pack("<H", 0xFFFF)
+           + bytes([fx.FC_CARRAY, 0x03]) + struct.pack("<H", 8) + descriptor + bytes([fx.FC_ULONG]))
+    decoder = TypeDecoder(memoryview(tfs), corr_size > 4, corr_size=corr_size)
+    decoder.decode(0)
+    assert [r.offset for r in decoder.counted] == [array_at]
+
+
+def test_a_truncated_union_is_recorded_not_fatal():
+    decoder = TypeDecoder(memoryview(bytes([0x2A, 0x08]) + struct.pack("<HH", 8, 5)), False)
+    assert isinstance(decoder.decode(0), SimpleType) and decoder.incomplete_pointees == [0]
+
+
+def test_a_self_referencing_struct_pointer_terminates():
+    members = bytes([fmt.FC_POINTER, fx.FC_END, fx.FC_PAD])
+    layout_at = 8 + len(members)
+    tfs = (bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 8) + struct.pack("<hh", 0, layout_at - 6)
+           + members + bytes([0x12, 0x00]) + struct.pack("<h", -(layout_at + 2)))  # FC_UP -> the struct itself
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), StructType) and decoder.incomplete_pointees == []
+
+
+def test_a_work_cap_inside_a_pointee_walk_still_propagates(monkeypatch):
+    monkeypatch.setattr(fmt, "MAX_DEPTH", 1)
+    decoder = TypeDecoder(memoryview(fx.unicode_string_type()), False)
+    with pytest.raises(LimitError):
+        decoder.decode(0)

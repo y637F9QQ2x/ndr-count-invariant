@@ -15,7 +15,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from . import fmt, invariants
 from .errors import MAX_FINDINGS, MAX_TOTAL_PROCS, MAX_TOTAL_TYPES, MAX_TYPES, LimitError, ParseError, cancel_poll
-from .model import ArrayType, Finding, Interface, Procedure, Report, StructType
+from .model import ArrayType, Finding, Interface, Procedure, ProcParam, Report, StructType
 from .pe import parse_pe
 from .stub import LocatedInterface, locate
 
@@ -93,18 +93,41 @@ def _decode_procs(located: LocatedInterface, is64: bool,
         except ParseError:
             continue
         procs.append(Procedure(index=index, proc_num=index, offset=offset, params=proc.params,
-                               has_new_corr=proc.has_new_corr))
+                               has_new_corr=proc.has_new_corr,
+                               has_range_on_conformance=proc.has_range_on_conformance))
     return procs
 
 
+def _stack_params(params: Tuple[ProcParam, ...]) -> Dict[int, int]:
+    """Stack offset -> parameter index, so a top-level correlation can name the parameter it reads."""
+    out: Dict[int, int] = {}
+    for param in params:
+        if param.stack_offset >= 0:
+            out.setdefault(param.stack_offset, param.index)
+    return out
+
+
 def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: int, start: int,
-             acc: _Accumulator, interface_offset: int = -1) -> None:
-    """Run the invariants over every array/struct the decoder produced since index ``start``."""
+             acc: _Accumulator, interface_offset: int = -1, params: Tuple[ProcParam, ...] = ()) -> None:
+    """Run the invariants over every array/struct the decoder produced since index ``start``.
+
+    A counted struct whose embedded array description decoded is not reported on its own: the
+    array carries the same correlations, so its finding stands for both and names the struct.
+    """
+    stack = _stack_params(params) if params else None
     for record in decoder.counted[start:]:
         if isinstance(record, ArrayType):
-            acc.add(uuid, invariants.array_findings(record, uuid, proc_num, param_index), interface_offset)
+            found = invariants.array_findings(record, uuid, proc_num, param_index, stack_params=stack)
+            enclosing = decoder.enclosing.get(record.offset)
+            if enclosing is not None:
+                suffix = f" (embedded in {enclosing[0]} at type offset {enclosing[1]:#x})"
+                found = [replace(f, detail=f.detail + suffix) for f in found]
+            acc.add(uuid, found, interface_offset)
         elif isinstance(record, StructType):
-            acc.add(uuid, invariants.struct_findings(record, uuid, proc_num, param_index), interface_offset)
+            if record.array_offset >= 0:
+                continue  # reported once, through its embedded array record
+            acc.add(uuid, invariants.struct_findings(record, uuid, proc_num, param_index, stack_params=stack),
+                    interface_offset)
 
 
 def _cap_note(warnings: Optional[List[str]], uuid: str, reasons: set, hits: int, what: str) -> None:
@@ -119,6 +142,10 @@ def _incomplete_note(warnings: Optional[List[str]], uuid: str, decoder: fmt.Type
         _note(warnings, f"interface {uuid}: the array description of {len(decoder.incomplete_structs)} counted "
                         f"struct(s) could not be decoded (first at type offset {decoder.incomplete_structs[0]:#x}); "
                         "their conformance and variance are unknown, not absent")
+    if decoder.incomplete_pointees:
+        _note(warnings, f"interface {uuid}: the member, pointer-layout or union-arm descriptions of "
+                        f"{len(decoder.incomplete_pointees)} type(s) could not all be decoded (first at type offset "
+                        f"{decoder.incomplete_pointees[0]:#x}); the types they reach were not checked")
 
 
 def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisOptions, acc: _Accumulator,
@@ -150,7 +177,10 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
                         f"{unread} procedures were not decoded")
     failed_procs = considered - unread - len(procs)
     robust = any(proc.has_new_corr for proc in procs)
-    decoder = fmt.TypeDecoder(located.type_string, robust, budget.types if budget is not None else None, tick)
+    # One type format string has one descriptor layout: 16 bytes once range-on-conformance is in use.
+    corr_size = fmt.corr_size_for(robust, any(p.has_new_corr and p.has_range_on_conformance for p in procs))
+    decoder = fmt.TypeDecoder(located.type_string, robust, budget.types if budget is not None else None, tick,
+                              corr_size)
     rooted = False
     roots = failed_roots = cap_hits = 0
     cap_reasons: set = set()
@@ -177,13 +207,13 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
                 cap_hits += 1
                 cap_reasons.add(exc.message)
                 rooted = True
-                _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where)
+                _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
                 continue
             except ParseError:
                 failed_roots += 1
                 continue
             rooted = True
-            _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where)
+            _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
     _cap_note(warnings, uuid, cap_reasons, cap_hits, "parameter roots")
     if failed_procs or failed_roots:
         _note(warnings, f"interface {uuid}: {failed_procs} of {considered} procedures and {failed_roots} of "
@@ -196,7 +226,7 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
             _note(warnings, f"interface {uuid}: the type format string is longer than the "
                             f"{MAX_TYPES}-byte scan cap; at least that many bytes were scanned")
         scan_decoder = fmt.TypeDecoder(located.type_string, robust, budget.types if budget is not None else None,
-                                       tick)
+                                       tick, corr_size)
         scan_hits = scan_failed = 0
         scan_reasons: set = set()
         for offset in fmt.scan_records(located.type_string, robust):
@@ -274,7 +304,8 @@ def analyze_bytes(data: bytes, options: Optional[AnalysisOptions] = None, *,
             procs_total += proc_count
         interfaces.append(Interface(uuid=item.uuid, version=item.version, syntax=item.syntax, va=item.va,
                                     file_offset=item.file_offset, decoded=item.decoded,
-                                    proc_count=proc_count or item.proc_count, note=item.note))
+                                    proc_count=proc_count or item.proc_count, note=item.note,
+                                    handlers=item.handlers))
     if over_budget:
         _note(warnings, f"the per-analysis work budget ({MAX_TOTAL_TYPES} type records, {MAX_TOTAL_PROCS} "
                         f"procedures) was reached; at least {over_budget} interfaces were not decoded")

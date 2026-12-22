@@ -27,6 +27,7 @@ FC_CSTRUCT = 0x17
 FC_BOGUS_STRUCT = 0x1A
 FC_END = 0x5B
 FC_PAD = 0x5C
+FC_POINTER = 0x36
 
 IMAGE_BASE_64 = 0x140000000
 IMAGE_BASE_32 = 0x00400000
@@ -43,6 +44,13 @@ def correlation(value_fc: int = FC_ULONG, offset: int = 0, corr_type: int = 0x00
     """A 4-byte correlation descriptor (6 bytes with the new-correlation layout)."""
     out = bytes([(corr_type & 0xF0) | (value_fc & 0x0F), operator & 0xFF]) + struct.pack("<h", offset)
     return out + (b"\x00\x00" if robust else b"")
+
+
+def correlation16(value_fc: int = FC_ULONG, offset: int = 0, corr_type: int = 0x00, operator: int = 0x00,
+                  valid: int = 0, low: int = 0, high: int = 0, flags: int = 0x01) -> bytes:
+    """A 16-byte correlation descriptor (new-correlation layout plus a range: valid, reserved, min, max)."""
+    head = bytes([(corr_type & 0xF0) | (value_fc & 0x0F), operator & 0xFF]) + struct.pack("<h", offset)
+    return head + bytes([flags, 0x00, valid, 0x00]) + struct.pack("<II", low, high)
 
 
 def carray(element_size: int, conf_offset: int = 0, element_fc: int = FC_ULONG, align: int = 3,
@@ -154,8 +162,12 @@ class _Blob:
 
 
 def build_interface(blob: _Blob, type_fs: bytes, proc_fs_list: Sequence[bytes], is64: bool,
-                    uuid: bytes = SAMPLE_UUID, syntax: bytes = NDR20_SYNTAX) -> int:
-    """Append one interface and its chain to ``blob``; return the interface VA."""
+                    uuid: bytes = SAMPLE_UUID, syntax: bytes = NDR20_SYNTAX,
+                    routines: Optional[Sequence[int]] = None) -> int:
+    """Append one interface and its chain to ``blob``; return the interface VA.
+
+    ``routines`` fills MIDL_SERVER_INFO.DispatchTable with those server routine addresses.
+    """
     ptr = 8 if is64 else 4
     type_fs_va = blob.add(type_fs)
     proc_fs = bytearray()
@@ -175,6 +187,9 @@ def build_interface(blob: _Blob, type_fs: bytes, proc_fs_list: Sequence[bytes], 
     struct.pack_into(pack, server, 0x00, stub_va)
     struct.pack_into(pack, server, 0x10 if is64 else 0x08, proc_fs_va)
     struct.pack_into(pack, server, 0x18 if is64 else 0x0C, fmt_off_va)
+    if routines is not None:
+        table_va = blob.add(b"".join(struct.pack(pack, r) for r in routines), align=ptr)
+        struct.pack_into(pack, server, ptr, table_va)
     server_va = blob.add(bytes(server), align=ptr)
     iface = bytearray(0x60 if is64 else 0x44)
     struct.pack_into("<I", iface, 0, 0x60 if is64 else 0x44)
@@ -257,3 +272,30 @@ def pe_segments(image: bytes, base: Optional[int] = None) -> List[Tuple[int, int
         vsize, rva, raw_size, raw_off = struct.unpack_from("<IIII", image, entry + 8)
         out.append((base + rva, max(vsize, raw_size), raw_off, raw_size))
     return out
+
+
+def spoolsv_like_bogus_array() -> bytes:
+    """The shape measured in spoolsv: FC_BOGUS_ARRAY, a 16-byte conformance, an all-0xFF 16-byte variance."""
+    none16 = b"\xff\xff\xff\xff" + bytes(12)
+    head = bytes([FC_BOGUS_ARRAY, 0x03]) + struct.pack("<H", 0) + correlation16(FC_ULONG, -8) + none16
+    return head + bytes([0x4C, 0x00]) + struct.pack("<h", 2) + bytes([FC_HYPER])
+
+
+FC_USHORT = 0x07
+FC_WCHAR = 0x05
+FC_DIV_2 = 0x55
+
+
+def unicode_string_type() -> bytes:
+    """An RPC_UNICODE_STRING-like FC_BOGUS_STRUCT: two shorts and a pointer to a size_is/length_is CVARRAY."""
+    members = bytes([0x06, 0x06, 0x39, FC_POINTER, FC_END, FC_PAD])  # SHORT SHORT ALIGNM8 POINTER END PAD
+    header_len = 8
+    layout_at = header_len + len(members)
+    cv_at = layout_at + 4
+    header = bytes([FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<h", 0)
+    header += struct.pack("<h", layout_at - 6)  # the second short (at 6) -> the pointer layout
+    pointer = bytes([0x12, 0x20]) + struct.pack("<h", cv_at - (layout_at + 2))  # FC_UP -> the CVARRAY
+    cvarray = (bytes([FC_CVARRAY, 0x01]) + struct.pack("<H", 2)
+               + correlation(FC_USHORT, 2, corr_type=0x10, operator=FC_DIV_2)
+               + correlation(FC_USHORT, 0, corr_type=0x10, operator=FC_DIV_2) + bytes([FC_WCHAR, FC_END]))
+    return header + members + pointer + cvarray

@@ -127,3 +127,73 @@ def test_locate_warns_when_the_scan_cap_is_hit(monkeypatch):
     warnings = []
     locate(parse_pe(fx.simple_image(is64=True)), warnings=warnings)
     assert any("scan cap" in w for w in warnings)
+
+
+# --- reviewed improvements (2026-12-23) -----------------------------------------------------------------------
+
+
+def test_iter_signatures_honours_bounds_and_yields_absolute_offsets():
+    data = NDR20_SIGNATURE + b"--" + NDR20_SIGNATURE + b"--" + NDR20_SIGNATURE
+    step = len(NDR20_SIGNATURE) + 2
+    assert list(iter_signatures(data, NDR20_SIGNATURE, start=1)) == [step, 2 * step]
+    assert list(iter_signatures(data, NDR20_SIGNATURE, start=1, end=2 * step + 4)) == [step]
+    assert list(iter_signatures(data, NDR20_SIGNATURE, start=0, end=0)) == []
+
+
+def test_a_whole_buffer_memoryview_is_searched_in_place():
+    from ndr_count_invariant.core.stub import _backing_bytes
+
+    raw = b"abc" + NDR20_SIGNATURE
+    assert _backing_bytes(memoryview(raw)) is raw
+    sliced = memoryview(raw)[1:]
+    assert _backing_bytes(sliced) == raw[1:] and _backing_bytes(sliced) is not raw
+    assert list(iter_signatures(memoryview(raw), NDR20_SIGNATURE)) == [3]
+
+
+def test_locate_does_not_copy_sections(monkeypatch):
+    import ndr_count_invariant.core.stub as stub
+
+    pe = parse_pe(fx.simple_image(is64=True))
+    seen = []
+    real = stub.iter_signatures
+
+    def spy(data, *args, **kwargs):
+        seen.append(data)
+        return real(data, *args, **kwargs)
+
+    monkeypatch.setattr(stub, "iter_signatures", spy)
+    assert len(locate(pe)) == 1
+    assert seen and all(data is pe.data.obj for data in seen)
+
+
+@pytest.mark.parametrize("length", [0x44, 0x5F, 0x61, 0x80, 0x10B])
+def test_locate_requires_the_exact_64bit_interface_length(length):
+    assert locate(parse_pe(_bare_interface(length=length))) == []
+
+
+def test_locate_requires_the_exact_32bit_interface_length():
+    image = bytearray(fx.simple_image(is64=False))
+    at = image.find(struct.pack("<I", 0x44) + fx.SAMPLE_UUID)
+    assert at > 0 and locate(parse_pe(bytes(image)))
+    struct.pack_into("<I", image, at, 0x60)
+    assert locate(parse_pe(bytes(image))) == []
+
+
+def test_a_client_interface_is_labelled_as_such():
+    from ndr_count_invariant.core.stub import CLIENT_INTERFACE_NOTE
+
+    mapped = fx.IMAGE_BASE_64 + fx.SECTION_RVA  # any mapped address stands in for a MIDL_STUBLESS_PROXY_INFO
+    found = locate(parse_pe(_bare_interface(interp=mapped)))
+    assert len(found) == 1 and not found[0].decoded and found[0].note == CLIENT_INTERFACE_NOTE
+    # An InterpreterInfo that is not mapped is a broken chain, not a client interface.
+    found = locate(parse_pe(_bare_interface(interp=0x7FF000000000)))
+    assert "could not be resolved" in found[0].note
+
+
+def test_server_routine_addresses_are_read_per_procedure():
+    for is64, base in ((True, fx.IMAGE_BASE_64), (False, fx.IMAGE_BASE_32)):
+        blob = fx._Blob(base)
+        fx.build_interface(blob, fx.carray(8), [fx.proc([0]), fx.proc([0]), fx.proc([0])], is64,
+                           routines=[base + 0x5000, 0, base + 0x5200])
+        found = locate(parse_pe(fx._dos_and_headers(is64, bytes(blob.buf))))
+        assert found[0].handlers == (base + 0x5000, 0, base + 0x5200)

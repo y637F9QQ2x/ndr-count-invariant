@@ -5,7 +5,10 @@ string (``TypeFormatString``) are byte programs the RPC/NDR engine runs to
 marshal parameters.  This module decodes the subset that describes counts and
 sizes: procedure headers and parameter descriptors, conformant and varying
 arrays, conformant and complex structures, and the correlation descriptors that
-drive their element counts and transmitted lengths.
+drive their element counts and transmitted lengths.  The walk also follows the
+pointees and members a counted array can hide behind: complex-struct member and
+pointer layouts, ``FC_PP`` pointer layouts of pointer structs and arrays, and
+union arms.
 
 Everything here is bounded: every read is range-checked over a ``memoryview``,
 the type-graph walk keeps a visited set and a depth limit, and a malformed byte
@@ -21,7 +24,7 @@ from .errors import MAX_DEPTH, MAX_PARAMS, MAX_TYPES, LimitError, ParseError
 from .model import ArrayType, Correlation, Procedure, ProcParam, SimpleType, StructType, corr_type_name
 
 __all__ = [
-    "ByteReader", "TypeDecoder", "array_fcs", "base_size", "decode_proc", "fc_name", "is_array_fc", "is_base_fc",
+    "CORR_SIZES", "ByteReader", "TypeDecoder", "array_fcs", "base_size", "corr_size_for", "decode_proc", "fc_name", "is_array_fc", "is_base_fc",
     "is_struct_fc", "read_correlation", "scan_records", "struct_fcs",
 ]
 
@@ -66,6 +69,21 @@ _OPERATOR_FCS = ("FC_DEREFERENCE", "FC_DIV_2", "FC_MULT_2", "FC_ADD_1", "FC_SUB_
 FC_END = 0x5b
 FC_PAD = 0x5c
 FC_EMBEDDED_COMPLEX = 0x4c
+FC_POINTER = 0x36
+FC_PP = 0x4b
+FC_NO_REPEAT = 0x46
+FC_FIXED_REPEAT = 0x47
+FC_VARIABLE_REPEAT = 0x48
+FC_STRING_SIZED = 0x44
+#: Pointer format characters (FC_RP, FC_UP, FC_OP, FC_FP): a 4-byte pointer description starts with one.
+_POINTER_CODES = (0x11, 0x12, 0x13, 0x14)
+#: Struct member-layout codes that occupy one byte: base types, FC_POINTER, alignment and padding marks.
+_SINGLE_MEMBER_CODES = frozenset(list(range(0x01, 0x11)) + [FC_POINTER, 0x37, 0x38, 0x39]
+                                 + list(range(0x3d, 0x44)) + [FC_PAD, 0xb8, 0xb9])
+#: Sized conformant strings (``[string, size_is(n)]``): ``(format character, element name, element size)``.
+_SIZED_STRINGS = ((0x22, "FC_CHAR", 1), (0x25, "FC_WCHAR", 2))
+#: Valid correlation-descriptor lengths: classic, new-correlation (robust), and robust with a range.
+CORR_SIZES = (4, 6, 16)
 FC_BIND_PRIMITIVE = 0x32
 FC_BIND_GENERIC = 0x31
 FC_BIND_CONTEXT = 0x30
@@ -78,6 +96,7 @@ _OI_HAS_RPCFLAGS = 0x08
 _OI2_HAS_EXTENSIONS = 0x40
 _OI2_HAS_RETURN = 0x04
 _OI2FLAGS2_HAS_NEW_CORR = 0x01
+_OI2FLAGS2_HAS_RANGE_ON_CONFORMANCE = 0x40
 #: Parameter-attribute bits (PARAM_ATTRIBUTES, LSB first in ndrtypes.h).
 _PARAM_IS_IN = 0x0008
 _PARAM_IS_OUT = 0x0010
@@ -163,17 +182,40 @@ class ByteReader:
         self._need(count)
 
 
-def read_correlation(reader: ByteReader, robust: bool) -> Correlation:
-    """Read one correlation descriptor (4 bytes, or 6 with the new-correlation layout)."""
+def corr_size_for(robust: bool, has_range: bool = False) -> int:
+    """The correlation-descriptor length: 4 classic, 6 new-correlation, 16 new-correlation with a range."""
+    if not robust:
+        return 4
+    return 16 if has_range else 6
+
+
+def read_correlation(reader: ByteReader, robust: bool, size: Optional[int] = None) -> Correlation:
+    """Read one correlation descriptor.
+
+    4 bytes classic, 6 with the new-correlation layout (``robust``), or 16 when the
+    procedures also carry INTERPRETER_OPT_FLAGS2 HasRangeOnConformance: the 6 bytes
+    followed by a range (valid byte, reserved byte, u32 minimum, u32 maximum).
+    ``size`` overrides the length derived from ``robust``.
+    """
+    if size is None:
+        size = corr_size_for(robust)
     b0 = reader.u8()
     op = reader.u8()
     offset = reader.i16()
     kind = corr_type_name(b0 & 0xF0)
     value_fc = fc_name(b0 & 0x0F)
     operator = "none" if op == 0 else fc_name(op)
-    if robust:
+    range_min = range_max = None
+    if size >= 6:
         reader.skip(2)  # NDR_CORRELATION_FLAGS and a reserved byte
-    return Correlation(kind, value_fc, operator, offset, robust)
+    if size >= 16:
+        valid = reader.u8()
+        reader.u8()  # reserved
+        low = reader.u32()
+        high = reader.u32()
+        if valid == 1:
+            range_min, range_max = low, high
+    return Correlation(kind, value_fc, operator, offset, size > 4, range_min, range_max)
 
 
 class TypeDecoder:
@@ -187,9 +229,11 @@ class TypeDecoder:
     """
 
     def __init__(self, data, robust: bool, limit: Optional[int] = None,
-                 tick: Optional[Callable[[], None]] = None) -> None:
+                 tick: Optional[Callable[[], None]] = None, corr_size: Optional[int] = None) -> None:
         self.data = data
         self.robust = robust
+        #: Correlation-descriptor length in bytes (4, 6 or 16); derived from ``robust`` unless given.
+        self.corr_size = corr_size if corr_size in CORR_SIZES else corr_size_for(robust)
         self._seen: Dict[int, object] = {}
         self._count = 0
         #: An optional record budget below :data:`MAX_TYPES` (a per-analysis budget shared by several decoders).
@@ -199,6 +243,11 @@ class TypeDecoder:
         self.counted: List[object] = []
         #: Offsets of structs whose conformant/varying array description could not be decoded.
         self.incomplete_structs: List[int] = []
+        #: Offsets of structs, arrays and unions whose member, pointer layout or arm descriptions could not
+        #: all be decoded (the types those reach were not checked).
+        self.incomplete_pointees: List[int] = []
+        #: Array offset -> ``(fc, offset)`` of the first counted struct that embeds that array description.
+        self.enclosing: Dict[int, Tuple[str, int]] = {}
 
     @property
     def cap(self) -> int:
@@ -254,7 +303,125 @@ class TypeDecoder:
             return self.decode(target, depth + 1)
         if name in ("FC_RP", "FC_UP", "FC_OP", "FC_FP"):
             return self._pointer(name, offset, reader, depth)
+        if name in ("FC_ENCAPSULATED_UNION", "FC_NON_ENCAPSULATED_UNION"):
+            self._guarded(lambda: self._union(name, reader, depth), offset)
+            return SimpleType(name, offset, 0)
+        for string_code, element_fc, element_size in _SIZED_STRINGS:
+            if code == string_code and reader.pos < len(self.data) and self.data[reader.pos] == FC_STRING_SIZED:
+                reader.u8()  # FC_STRING_SIZED
+                conformance = read_correlation(reader, self.robust, self.corr_size)
+                return ArrayType(name, offset, element_size, conformance, None, element_fc)
         return SimpleType(name, offset, base_size(name))
+
+    # -- embedded pointees ---------------------------------------------------------------------------------
+    def _guarded(self, walk: Callable[[], None], origin: int) -> None:
+        """Run an embedded-pointee walk; a malformed layout is recorded, never fatal to the enclosing type.
+
+        A work cap (:class:`~.errors.LimitError`) still propagates so the caller reports it.
+        """
+        try:
+            walk()
+        except LimitError:
+            raise
+        except ParseError:
+            self.incomplete_pointees.append(origin)
+
+    def _follow(self, target: int, depth: int, origin: int) -> None:
+        """Decode the type at ``target`` for its counted records; a failure is recorded against ``origin``."""
+        self._guarded(lambda: self.decode(target, depth + 1), origin)
+
+    def _follow_pointer(self, at: int, depth: int, origin: int) -> bool:
+        """Follow the 4-byte pointer description at ``at``; False (and recorded) when it is not one."""
+        if not 0 <= at < len(self.data) or self.data[at] not in _POINTER_CODES:
+            self.incomplete_pointees.append(origin)
+            return False
+        self._follow(at, depth, origin)
+        return True
+
+    def _pp_layout(self, reader: ByteReader, depth: int, origin: int) -> None:
+        """Walk an ``FC_PP FC_PAD {pointer instance} FC_END`` pointer layout, following every pointer."""
+        reader.u8()  # FC_PP
+        reader.u8()  # FC_PAD
+        while True:
+            kind = reader.u8()
+            if kind == FC_END:
+                return
+            if kind == FC_NO_REPEAT:
+                reader.u8()  # FC_PAD
+                count = 1
+                pairs = False
+            elif kind == FC_FIXED_REPEAT:
+                reader.u8()  # FC_PAD
+                reader.u16()  # iterations
+                reader.u16()  # increment
+                reader.u16()  # offset to the array
+                count = reader.u16()
+                pairs = True
+            elif kind == FC_VARIABLE_REPEAT:
+                reader.u8()  # FC_FIXED_OFFSET or FC_VARIABLE_OFFSET
+                reader.u16()  # increment
+                reader.u16()  # offset to the array
+                count = reader.u16()
+                pairs = True
+            else:
+                raise ParseError("unknown pointer-layout entry", reader.pos - 1)
+            if not pairs:
+                reader.u16()  # offset to the pointer in memory
+                reader.u16()  # offset to the pointer in the buffer
+            for index in range(count):
+                if pairs:
+                    reader.u16()
+                    reader.u16()
+                at = reader.pos
+                reader.skip(4)  # every read is bounded, so ``count`` cannot run past the format string
+                self._follow_pointer(at, depth, origin)
+
+    def _bogus_members(self, offset: int, members: int, pointer_layout: Optional[int], depth: int) -> None:
+        """Walk an FC_BOGUS_STRUCT member layout; follow embedded-complex members and each FC_POINTER's pointee."""
+        reader = ByteReader(self.data, members)
+        pointers = 0
+        while True:
+            code = reader.u8()
+            if code == FC_END:
+                break
+            if code == FC_EMBEDDED_COMPLEX:
+                at = reader.pos - 1
+                reader.skip(3)  # memory pad and the offset (decoded by the record at ``at``)
+                self._follow(at, depth, offset)
+            elif code == FC_POINTER:
+                pointers += 1
+            elif code not in _SINGLE_MEMBER_CODES:
+                raise ParseError("unknown struct member", reader.pos - 1)
+        if pointer_layout is None:
+            return
+        for index in range(pointers):  # one 4-byte pointer description per FC_POINTER member, in order
+            if not self._follow_pointer(pointer_layout + 4 * index, depth, offset):
+                return  # a misaligned layout: the later entries cannot be trusted
+
+    def _union(self, name: str, reader: ByteReader, depth: int) -> None:
+        """Walk the arms of an encapsulated or non-encapsulated union and follow each arm type."""
+        origin = reader.pos - 1
+        reader.u8()  # switch type
+        if name == "FC_NON_ENCAPSULATED_UNION":
+            read_correlation(reader, self.robust, self.corr_size)  # switch_is
+            at = reader.pos
+            arms = ByteReader(self.data, at + reader.i16())
+        else:
+            arms = reader
+        arms.u16()  # memory size
+        count = arms.u16() & 0x0FFF
+        for index in range(count):
+            arms.u32()  # case value
+            self._arm(arms, depth, origin)
+        self._arm(arms, depth, origin)  # the default arm
+
+    def _arm(self, reader: ByteReader, depth: int, origin: int) -> None:
+        at = reader.pos
+        value = reader.u16()
+        if value in (0, 0xFFFF) or (value & 0xFF00) == 0x8000:  # empty / no default / inline simple type
+            return
+        delta = value - 0x10000 if value & 0x8000 else value
+        self._follow(at + delta, depth, origin)
 
     def _element(self, reader: ByteReader, offset: int, depth: int) -> Tuple[str, int]:
         """Decode the element description that follows an array header; return its ``(fc, size)``."""
@@ -269,7 +436,10 @@ class TypeDecoder:
             if isinstance(inner, ArrayType):
                 return inner.fc, inner.element_size
             return getattr(inner, "fc", name), getattr(inner, "size", 0)
-        if name in ("FC_RP", "FC_UP", "FC_OP", "FC_FP", "FC_POINTER"):
+        if name in ("FC_RP", "FC_UP", "FC_OP", "FC_FP"):
+            self._follow(reader.pos, depth, offset)  # an array of pointers: the pointees can hold counted types
+            return name, 0
+        if name == "FC_POINTER":
             return name, 0
         return name, base_size(name)
 
@@ -289,9 +459,9 @@ class TypeDecoder:
         """A bogus-array correlation; an all-0xFF descriptor means "none" (not conformant / not varying)."""
         at = reader.pos
         if bytes(self.data[at:at + 4]) == b"\xff\xff\xff\xff":
-            reader.skip(6 if self.robust else 4)
+            reader.skip(self.corr_size)
             return None
-        return read_correlation(reader, self.robust)
+        return read_correlation(reader, self.robust, self.corr_size)
 
     def _array(self, name: str, offset: int, reader: ByteReader, depth: int) -> ArrayType:
         reader.u8()  # alignment
@@ -300,11 +470,11 @@ class TypeDecoder:
         element_size = 0
         if name == "FC_CARRAY":
             element_size = reader.u16()
-            conformance = read_correlation(reader, self.robust)
+            conformance = read_correlation(reader, self.robust, self.corr_size)
         elif name == "FC_CVARRAY":
             element_size = reader.u16()
-            conformance = read_correlation(reader, self.robust)
-            variance = read_correlation(reader, self.robust)
+            conformance = read_correlation(reader, self.robust, self.corr_size)
+            variance = read_correlation(reader, self.robust, self.corr_size)
         elif name == "FC_SMFARRAY":
             reader.u16()  # total byte size
         elif name == "FC_LGFARRAY":
@@ -313,17 +483,29 @@ class TypeDecoder:
             reader.u16()  # total size
             reader.u16()  # number of elements
             element_size = reader.u16()
-            variance = read_correlation(reader, self.robust)
+            variance = read_correlation(reader, self.robust, self.corr_size)
         elif name == "FC_LGVARRAY":
             reader.u32()
             reader.u32()
             element_size = reader.u16()
-            variance = read_correlation(reader, self.robust)
+            variance = read_correlation(reader, self.robust, self.corr_size)
         elif name == "FC_BOGUS_ARRAY":
             reader.u16()  # number of fixed elements
             conformance = self._complex_correlation(reader)
             variance = self._complex_correlation(reader)
-        element_fc, element_bytes = self._element(reader, offset, depth)
+        element_fc, element_bytes = "", 0
+        if reader.pos < len(self.data) and self.data[reader.pos] == FC_PP and name != "FC_BOGUS_ARRAY":
+            layout_ok = [False]
+
+            def walk() -> None:
+                self._pp_layout(reader, depth, offset)
+                layout_ok[0] = True
+
+            self._guarded(walk, offset)
+            if layout_ok[0]:
+                element_fc, element_bytes = self._element(reader, offset, depth)
+        else:
+            element_fc, element_bytes = self._element(reader, offset, depth)
         if not element_size:
             element_size = element_bytes
         return ArrayType(name, offset, element_size, conformance, variance, element_fc)
@@ -335,18 +517,23 @@ class TypeDecoder:
         variance: Optional[Correlation] = None
         element_size = 0
         array_target: Optional[int] = None
+        pointer_layout: Optional[int] = None
+        members: Optional[int] = None
         if name in ("FC_CSTRUCT", "FC_CVSTRUCT", "FC_CPSTRUCT"):
             at = reader.pos
             array_target = at + reader.i16()
         elif name == "FC_BOGUS_STRUCT":
             # -Oicf ABI: the FIRST short after memory_size is the offset to the conformant/varying
             # array description (0 when there is none); the SECOND is the offset to the pointer
-            # layout, which the count/size invariants do not need.  Both are relative to their own
-            # field.  (Earlier code read these in the reverse order.)
+            # layout (one 4-byte pointer description per FC_POINTER member).  Both are relative to
+            # their own field.  (Earlier code read these in the reverse order.)
             at = reader.pos
             delta = reader.i16()  # offset to the conformant/varying array description, or 0
             array_target = at + delta if delta else None
-            reader.i16()  # offset to the pointer layout, or 0
+            at = reader.pos
+            ptr_delta = reader.i16()  # offset to the pointer layout, or 0
+            pointer_layout = at + ptr_delta if ptr_delta else None
+            members = reader.pos  # the member layout follows the two offsets
         if array_target is not None and 0 <= array_target < len(self.data):
             try:
                 inner = self.decode(array_target, depth + 1)
@@ -359,7 +546,18 @@ class TypeDecoder:
                 conformance = inner.conformance
                 variance = inner.variance
                 element_size = inner.element_size
-        return StructType(name, offset, memory_size, conformance, variance, element_size)
+                self.enclosing.setdefault(array_target, (name, offset))
+            else:
+                array_target = None
+        else:
+            array_target = None
+        if name in ("FC_PSTRUCT", "FC_CPSTRUCT", "FC_CVSTRUCT"):
+            if reader.pos < len(self.data) and self.data[reader.pos] == FC_PP:
+                self._guarded(lambda: self._pp_layout(reader, depth, offset), offset)
+        elif members is not None:
+            self._guarded(lambda: self._bogus_members(offset, members, pointer_layout, depth), offset)
+        return StructType(name, offset, memory_size, conformance, variance, element_size,
+                          -1 if array_target is None else array_target)
 
 
 def _handle_length(data, pos: int) -> int:
@@ -397,26 +595,29 @@ def decode_proc(data, offset: int, is64: bool) -> Procedure:
     number_params = reader.u8()
     if number_params > MAX_PARAMS:
         raise LimitError("too many parameters", offset)
-    has_new_corr = False
+    has_new_corr = has_range = False
     if oi2_flags & _OI2_HAS_EXTENSIONS:
         ext_size = reader.u8()
         if ext_size < 2:
             raise ParseError("short procedure extension", offset)
         flags2 = reader.u8()
         has_new_corr = bool(flags2 & _OI2FLAGS2_HAS_NEW_CORR)
+        has_range = bool(flags2 & _OI2FLAGS2_HAS_RANGE_ON_CONFORMANCE)
         reader.skip(ext_size - 2)
     params: List[ProcParam] = []
     for index in range(number_params):
         attrs = reader.u16()
-        reader.u16()  # stack offset
+        stack_offset = reader.u16()
         type_field = reader.u16()
         is_basetype = bool(attrs & _PARAM_IS_BASETYPE)
         type_fc = fc_name(type_field & 0xFF) if is_basetype else ""
         params.append(ProcParam(index=index, is_in=bool(attrs & _PARAM_IS_IN),
                                 is_out=bool(attrs & _PARAM_IS_OUT), is_basetype=is_basetype,
                                 is_simple_ref=bool(attrs & _PARAM_IS_SIMPLE_REF),
-                                type_offset=0 if is_basetype else type_field, type_fc=type_fc))
-    return Procedure(index=0, proc_num=0, offset=offset, params=tuple(params), has_new_corr=has_new_corr)
+                                type_offset=0 if is_basetype else type_field, type_fc=type_fc,
+                                stack_offset=stack_offset))
+    return Procedure(index=0, proc_num=0, offset=offset, params=tuple(params), has_new_corr=has_new_corr,
+                     has_range_on_conformance=has_range)
 
 
 def scan_records(data, robust: bool) -> Iterator[int]:

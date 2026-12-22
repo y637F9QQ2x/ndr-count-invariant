@@ -9,7 +9,7 @@ conformance count).  A flag is evidence to review, not proof of a bug.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .model import ArrayType, Correlation, Finding, StructType
 
@@ -44,33 +44,48 @@ def _emit(invariant: str, severity: str, uuid: str, proc_num: int, param_index: 
                    param_index=param_index, type_fc=fc, type_offset=offset, element_size=element_size, detail=detail)
 
 
+def _describe(corr: Correlation, stack_params: Optional[Dict[int, int]]) -> str:
+    """The correlation's description; a top-level one also names the parameter at its stack offset."""
+    param = stack_params.get(corr.offset) if stack_params and corr.is_top_level else None
+    return corr.describe(param)
+
+
 def _count_and_length(conformance: Optional[Correlation], variance: Optional[Correlation], fc: str, offset: int,
-                      element_size: int, uuid: str, proc_num: int, param_index: int) -> List[Finding]:
+                      element_size: int, uuid: str, proc_num: int, param_index: int,
+                      stack_params: Optional[Dict[int, int]] = None) -> List[Finding]:
     findings: List[Finding] = []
+    conf_text = _describe(conformance, stack_params) if conformance is not None else ""
+    var_text = _describe(variance, stack_params) if variance is not None else ""
     if (conformance is not None and variance is not None and conformance.client_settable
             and variance.client_settable
             and (conformance.offset != variance.offset or conformance.value_fc != variance.value_fc)):
         findings.append(_emit(OFFSET_MISMATCH, "medium", uuid, proc_num, param_index, fc, offset, element_size,
-                              f"conformance ({conformance.describe()}) and variance ({variance.describe()}) "
+                              f"conformance ({conf_text}) and variance ({var_text}) "
                               "point at different describing fields"))
     if _corr_wrappable(conformance) and element_size >= _WRAP_MIN_ELEMENT:
         findings.append(_emit(SIZE_MULTIPLY_WRAP, _severity_for_wrap(element_size), uuid, proc_num, param_index,
                               fc, offset, element_size,
-                              f"element_size {element_size} times the client count ({conformance.describe()}) "
+                              f"element_size {element_size} times the client count ({conf_text}) "
                               "can exceed 32 bits"))
     if _corr_wrappable(variance):
         findings.append(_emit(CLIENT_LENGTH_BOUND, "medium", uuid, proc_num, param_index, fc, offset, element_size,
-                              f"transmitted length is client-settable ({variance.describe()})"))
+                              f"transmitted length is client-settable ({var_text})"))
     return findings
 
 
-def array_findings(array: ArrayType, uuid: str = "", proc_num: int = 0, param_index: int = -1) -> List[Finding]:
-    """Invariant violations an array record raises (empty for a fixed array with no correlations)."""
+def array_findings(array: ArrayType, uuid: str = "", proc_num: int = 0, param_index: int = -1, *,
+                   stack_params: Optional[Dict[int, int]] = None) -> List[Finding]:
+    """Invariant violations an array record raises (empty for a fixed array with no correlations).
+
+    ``stack_params`` maps a procedure's parameter stack offsets to their indexes, so a top-level
+    correlation names the parameter it reads.
+    """
     return _count_and_length(array.conformance, array.variance, array.fc, array.offset, array.element_size,
-                             uuid, proc_num, param_index)
+                             uuid, proc_num, param_index, stack_params)
 
 
-def struct_findings(struct: StructType, uuid: str = "", proc_num: int = 0, param_index: int = -1) -> List[Finding]:
+def struct_findings(struct: StructType, uuid: str = "", proc_num: int = 0, param_index: int = -1, *,
+                    stack_params: Optional[Dict[int, int]] = None) -> List[Finding]:
     """Invariant violations a conformant or complex struct raises through its embedded sized array."""
     return _count_and_length(struct.conformance, struct.variance, struct.fc, struct.offset, struct.element_size,
-                             uuid, proc_num, param_index)
+                             uuid, proc_num, param_index, stack_params)

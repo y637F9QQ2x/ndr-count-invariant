@@ -18,7 +18,7 @@ from typing import Callable, List, Optional, Tuple
 from .errors import MAX_INTERFACES, MAX_PROCS, MAX_SCAN_BYTES
 from .pe import PeFile
 
-__all__ = ["NDR20_SIGNATURE", "NDR64_SIGNATURE", "LocatedInterface", "format_guid", "iter_signatures", "locate"]
+__all__ = ["CLIENT_INTERFACE_NOTE", "NDR20_SIGNATURE", "NDR64_SIGNATURE", "UNRESOLVED_NOTE", "LocatedInterface", "format_guid", "iter_signatures", "locate"]
 
 #: ``RPC_SYNTAX_IDENTIFIER`` bytes (GUID little-endian + ``MajorVersion``/``MinorVersion`` u16 pair).
 NDR20_SIGNATURE = (b"\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60"
@@ -29,6 +29,11 @@ NDR64_SIGNATURE = (b"\x33\x05\x71\x71\xba\xbe\x37\x49\x83\x19\xb5\xdb\xef\x9c\xc
 _TRANSFER_SYNTAX_OFFSET = 24
 #: Byte windows one search covers (a find over a whole large section holds the GIL for ~0.5 s per 32 MiB).
 _SEARCH_WINDOW = 1 << 20
+#: sizeof(RPC_SERVER_INTERFACE) == sizeof(RPC_CLIENT_INTERFACE): the exact Length field value per word size.
+_INTERFACE_LENGTH_64 = 0x60
+_INTERFACE_LENGTH_32 = 0x44
+CLIENT_INTERFACE_NOTE = "RPC client interface (no server dispatch table); not a server-side unmarshalling surface"
+UNRESOLVED_NOTE = "NDR20 interface detected; its format-string chain could not be resolved"
 #: How often the per-procedure offset loop polls the cancel callback (the poll is itself time-throttled).
 _LOOP_TICK = 1024
 
@@ -60,6 +65,8 @@ class LocatedInterface:
     note: str = ""
     unread_offsets: int = 0
     chain: Tuple[int, ...] = ()
+    #: Server routine address per procedure (MIDL_SERVER_INFO.DispatchTable); 0 where unreadable.
+    handlers: Tuple[int, ...] = ()
 
 
 def format_guid(raw: bytes) -> str:
@@ -74,12 +81,29 @@ def format_guid(raw: bytes) -> str:
             f"{tail[2]:02x}{tail[3]:02x}{tail[4]:02x}{tail[5]:02x}{tail[6]:02x}{tail[7]:02x}")
 
 
-def iter_signatures(data, signature: bytes, tick: Optional[Callable[[], None]] = None):
-    """Yield every file offset where ``signature`` occurs, searching in overlapping windows."""
-    total = len(data)
+def _backing_bytes(data):
+    """``data`` as a searchable bytes-like object, without copying a whole-buffer ``memoryview``."""
+    if isinstance(data, (bytes, bytearray)):
+        return data
+    if isinstance(data, memoryview):
+        owner = data.obj
+        if isinstance(owner, (bytes, bytearray)) and data.nbytes == len(owner) and data.c_contiguous:
+            return owner
+    return bytes(data)
+
+
+def iter_signatures(data, signature: bytes, tick: Optional[Callable[[], None]] = None,
+                    start: int = 0, end: Optional[int] = None):
+    """Yield every offset in ``data`` where ``signature`` occurs within ``[start, end)``.
+
+    The search runs in overlapping windows; a ``bytes`` buffer (or a ``memoryview``
+    over a whole one) is searched in place, so a caller passes the whole image with
+    bounds instead of copying each section.
+    """
+    raw = _backing_bytes(data)
+    total = len(raw) if end is None else max(0, min(end, len(raw)))
     overlap = max(0, len(signature) - 1)
-    pos = 0
-    raw = data if isinstance(data, (bytes, bytearray)) else bytes(data)
+    pos = max(0, start)
     while pos < total:
         limit = min(total, pos + _SEARCH_WINDOW)
         hit = raw.find(signature, pos, min(total, limit + overlap))
@@ -110,10 +134,13 @@ def _format_types_offset(pe: PeFile) -> int:
 
 def _resolve_ndr20(pe: PeFile, interface_va: int,
                    tick: Optional[Callable[[], None]] = None
-                   ) -> Optional[Tuple[int, Tuple[int, ...], memoryview, memoryview, int, Tuple[int, int]]]:
+                   ) -> Optional[Tuple[int, Tuple[int, ...], memoryview, memoryview, int, Tuple[int, int],
+                                       Tuple[int, ...]]]:
     """Follow the chain from an NDR20 interface.
 
-    Returns ``(proc_count, fmt_offsets, proc_bytes, type_bytes, unread, (interp, dispatch_table))``.
+    Returns ``(proc_count, fmt_offsets, proc_bytes, type_bytes, unread, (interp, dispatch_table), handlers)``;
+    ``handlers`` holds the server routine address per procedure (empty when the
+    MIDL_SERVER_INFO DispatchTable is NULL or unreadable).
     A FmtStringOffset entry that cannot be read (``-1``) or that points past the proc
     format string is kept in place and counted in ``unread``, never silently dropped
     together with every procedure after it.
@@ -123,6 +150,7 @@ def _resolve_ndr20(pe: PeFile, interface_va: int,
     dispatch_table = pe.read_pointer(interface_va + dispatch_field)
     if not interp or not dispatch_table:
         return None
+    routines = pe.read_pointer(interp + pe.pointer_size)  # MIDL_SERVER_INFO.DispatchTable (SERVER_ROUTINE[])
     stub_field, proc_field, fmt_field = _server_info_fields(pe)
     stub_desc = pe.read_pointer(interp + stub_field)
     proc_string_va = pe.read_pointer(interp + proc_field)
@@ -140,10 +168,13 @@ def _resolve_ndr20(pe: PeFile, interface_va: int,
     if count is None or count == 0 or count > MAX_PROCS:
         return None
     offsets: List[int] = []
+    handlers: List[int] = []
     unread = 0
     for index in range(count):
         if tick is not None and index % _LOOP_TICK == 0:
             tick()
+        if routines:
+            handlers.append(pe.read_pointer(routines + pe.pointer_size * index) or 0)
         entry = pe.read_va(fmt_offsets_va + 2 * index, 2)
         if entry is None:
             offsets.append(-1)
@@ -155,7 +186,7 @@ def _resolve_ndr20(pe: PeFile, interface_va: int,
         offsets.append(value)
     if unread >= len(offsets):  # not one usable entry: the chain was not really resolved
         return None
-    return count, tuple(offsets), proc_bytes, type_bytes, unread, (interp, dispatch_table)
+    return count, tuple(offsets), proc_bytes, type_bytes, unread, (interp, dispatch_table), tuple(handlers)
 
 
 def _located(pe: PeFile, hit: int, syntax: str,
@@ -167,7 +198,7 @@ def _located(pe: PeFile, hit: int, syntax: str,
     if interface_va is None:
         return None
     length = pe.read_u32_va(interface_va)
-    if length is None or not 0x3C <= length <= 0x200:  # RPC_SERVER/CLIENT_INTERFACE Length (0x44 x86, 0x60 x64)
+    if length != (_INTERFACE_LENGTH_64 if pe.is64 else _INTERFACE_LENGTH_32):  # the exact struct size
         return None
     uuid_raw = pe.read_va(interface_va + 4, 20)
     if uuid_raw is None:
@@ -180,10 +211,20 @@ def _located(pe: PeFile, hit: int, syntax: str,
     resolved = _resolve_ndr20(pe, interface_va, tick)
     if resolved is None:
         return LocatedInterface(uuid, version, syntax, interface_va, interface_offset, False, 0, (), None, None,
-                                note="NDR20 interface detected; its format-string chain could not be resolved")
-    count, offsets, proc_bytes, type_bytes, unread, chain = resolved
+                                note=_unresolved_note(pe, interface_va))
+    count, offsets, proc_bytes, type_bytes, unread, chain, handlers = resolved
     return LocatedInterface(uuid, version, syntax, interface_va, interface_offset, True, count, offsets,
-                            proc_bytes, type_bytes, unread_offsets=unread, chain=chain)
+                            proc_bytes, type_bytes, unread_offsets=unread, chain=chain, handlers=handlers)
+
+
+def _unresolved_note(pe: PeFile, interface_va: int) -> str:
+    """Why an NDR20 interface was not decoded: a client interface (NULL DispatchTable) or a broken chain."""
+    dispatch_field, interp_field = _interface_fields(pe)
+    interp = pe.read_pointer(interface_va + interp_field)
+    dispatch_table = pe.read_pointer(interface_va + dispatch_field)
+    if interp and dispatch_table == 0 and pe.va_to_offset(interp) is not None:
+        return CLIENT_INTERFACE_NOTE
+    return UNRESOLVED_NOTE
 
 
 def locate(pe: PeFile, tick: Optional[Callable[[], None]] = None,
@@ -196,6 +237,7 @@ def locate(pe: PeFile, tick: Optional[Callable[[], None]] = None,
     """
     found: List[LocatedInterface] = []
     seen = set()
+    raw = _backing_bytes(pe.data)  # searched in place with per-section bounds: no per-section copy
     for section in pe.data_sections():
         base = section.raw_offset
         scan_size = section.raw_size
@@ -204,10 +246,8 @@ def locate(pe: PeFile, tick: Optional[Callable[[], None]] = None,
                 warnings.append(f"section {section.name!r} is larger than the {MAX_SCAN_BYTES}-byte scan cap; "
                                 f"scanning its first {MAX_SCAN_BYTES} bytes only")
             scan_size = MAX_SCAN_BYTES
-        view = pe.data[base:base + scan_size]
         for syntax, signature in (("NDR20", NDR20_SIGNATURE), ("NDR64", NDR64_SIGNATURE)):
-            for local in iter_signatures(view, signature, tick):
-                hit = base + local
+            for hit in iter_signatures(raw, signature, tick, base, base + scan_size):
                 if hit in seen:
                     continue
                 seen.add(hit)
