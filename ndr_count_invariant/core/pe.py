@@ -9,6 +9,8 @@ size and offset is range-checked, and a malformed header only ever raises
 
 from __future__ import annotations
 
+import bisect
+import heapq
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
@@ -49,10 +51,36 @@ class PeSection:
         return max(self.virtual_size, self.raw_size)
 
 
+def _rva_index(sections: Tuple[PeSection, ...]) -> Tuple[List[int], List[int], List[Optional[PeSection]]]:
+    """Disjoint ``[start, end)`` RVA intervals, each owned by the FIRST section (table order) covering it.
+
+    Built with one sweep (O(n log n)), so a lookup is a bisect instead of a scan over every section,
+    with exactly the first-match semantics of a linear scan even when crafted sections overlap.
+    """
+    points = sorted({s.virtual_address for s in sections} | {s.virtual_address + s.mapped_size for s in sections})
+    by_start = sorted(range(len(sections)), key=lambda i: sections[i].virtual_address)
+    heap: List[Tuple[int, int]] = []  # (table index, end): the smallest active index owns the interval
+    starts: List[int] = []
+    ends: List[int] = []
+    owners: List[Optional[PeSection]] = []
+    nxt = 0
+    for here, there in zip(points, points[1:]):
+        while nxt < len(by_start) and sections[by_start[nxt]].virtual_address <= here:
+            index = by_start[nxt]
+            heapq.heappush(heap, (index, sections[index].virtual_address + sections[index].mapped_size))
+            nxt += 1
+        while heap and heap[0][1] <= here:
+            heapq.heappop(heap)
+        starts.append(here)
+        ends.append(there)
+        owners.append(sections[heap[0][0]] if heap else None)
+    return starts, ends, owners
+
+
 class PeFile:
     """A parsed PE image.  Address translation is clamped to each section's raw bytes."""
 
-    __slots__ = ("data", "is64", "image_base", "sections", "pointer_size")
+    __slots__ = ("data", "is64", "image_base", "sections", "pointer_size", "_starts", "_ends", "_owners")
 
     def __init__(self, data, is64: bool, image_base: int, sections: Tuple[PeSection, ...]) -> None:
         self.data = data
@@ -60,13 +88,14 @@ class PeFile:
         self.image_base = image_base
         self.sections = sections
         self.pointer_size = 8 if is64 else 4
+        self._starts, self._ends, self._owners = _rva_index(tuple(sections))
 
     # -- address translation ------------------------------------------------
     def section_at_rva(self, rva: int) -> Optional[PeSection]:
-        for section in self.sections:
-            if section.virtual_address <= rva < section.virtual_address + section.mapped_size:
-                return section
-        return None
+        at = bisect.bisect_right(self._starts, rva) - 1
+        if at < 0 or rva >= self._ends[at]:
+            return None
+        return self._owners[at]
 
     def rva_to_offset(self, rva: int) -> Optional[int]:
         section = self.section_at_rva(rva)

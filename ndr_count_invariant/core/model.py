@@ -17,6 +17,8 @@ __all__ = [
 #: Correlation-type names as ``(high nibble of the first descriptor byte, name)`` pairs (FC_*_CONFORMANCE).
 CORR_TYPE_PAIRS = ((0x00, "normal"), (0x10, "pointer"), (0x20, "top-level"), (0x40, "constant"),
                    (0x80, "top-level-multid"))
+#: The correlation types whose value is read from a field on the wire (everything but ``constant``/unknown).
+_FIELD_DRIVEN_KINDS = ("normal", "pointer", "top-level", "top-level-multid")
 
 
 def corr_type_name(high_nibble: int) -> str:
@@ -51,8 +53,12 @@ class Correlation:
 
     @property
     def client_settable(self) -> bool:
-        """A field-driven (not constant) correlation: its value comes from the wire, so the client sets it."""
-        return self.kind != "constant"
+        """A field-driven (not constant) correlation: its value comes from the wire, so the client sets it.
+
+        Only the known field-driven kinds count; an ``unknown-*`` kind (for example an all-0xFF "none"
+        descriptor) is not treated as client-settable.
+        """
+        return self.kind in _FIELD_DRIVEN_KINDS
 
     def describe(self) -> str:
         if self.is_constant:
@@ -159,6 +165,8 @@ class Finding:
     type_offset: int
     element_size: int
     detail: str
+    #: File offset of the exact located interface the finding came from (-1 when not tied to one).
+    interface_offset: int = -1
 
     def sort_key(self) -> Tuple[int, int, int, int]:
         order = {"high": 0, "medium": 1, "low": 2}.get(self.severity, 3)

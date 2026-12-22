@@ -15,7 +15,7 @@ values are the public SDK ABI (``ndrtypes.h``), re-derived here, not copied.
 
 from __future__ import annotations
 
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from .errors import MAX_DEPTH, MAX_PARAMS, MAX_TYPES, LimitError, ParseError
 from .model import ArrayType, Correlation, Procedure, ProcParam, SimpleType, StructType, corr_type_name
@@ -69,6 +69,10 @@ FC_EMBEDDED_COMPLEX = 0x4c
 FC_BIND_PRIMITIVE = 0x32
 FC_BIND_GENERIC = 0x31
 FC_BIND_CONTEXT = 0x30
+#: Pointer-descriptor flag: the pointee is an inline base type (``FC_xP flags base_type FC_PAD``), not an offset.
+_FC_SIMPLE_POINTER = 0x08
+#: How often (in type records) the type-graph walk polls the cancel callback.
+_DECODE_TICK = 1024
 #: Proc header interpreter flags / optional flags that change the header length.
 _OI_HAS_RPCFLAGS = 0x08
 _OI2_HAS_EXTENSIONS = 0x40
@@ -182,13 +186,29 @@ class TypeDecoder:
     memoizes; the depth limit and the record cap bound a crafted input.
     """
 
-    def __init__(self, data, robust: bool) -> None:
+    def __init__(self, data, robust: bool, limit: Optional[int] = None,
+                 tick: Optional[Callable[[], None]] = None) -> None:
         self.data = data
         self.robust = robust
         self._seen: Dict[int, object] = {}
         self._count = 0
+        #: An optional record budget below :data:`MAX_TYPES` (a per-analysis budget shared by several decoders).
+        self._limit = limit
+        self._tick = tick
         #: Every ArrayType / StructType record created, in the order they were decoded.
         self.counted: List[object] = []
+        #: Offsets of structs whose conformant/varying array description could not be decoded.
+        self.incomplete_structs: List[int] = []
+
+    @property
+    def cap(self) -> int:
+        """The most type records this decoder creates before it raises :class:`~.errors.LimitError`."""
+        return MAX_TYPES if self._limit is None else max(0, min(self._limit, MAX_TYPES))
+
+    @property
+    def exhausted(self) -> bool:
+        """True once the record cap is reached: every later new root raises at once."""
+        return self._count >= self.cap
 
     @property
     def records(self) -> int:
@@ -201,12 +221,20 @@ class TypeDecoder:
             return self._seen[offset]
         if depth > MAX_DEPTH:
             raise LimitError("type nesting too deep", offset)
-        if self._count >= MAX_TYPES:
+        if self._count >= self.cap:
             raise LimitError("too many type records", offset)
         self._count += 1
-        # A placeholder guards against infinite recursion on a self-referential type.
+        if self._tick is not None and self._count % _DECODE_TICK == 0:
+            self._tick()
+        # A placeholder guards against infinite recursion on a self-referential type while it is decoded.
         self._seen[offset] = SimpleType(fc_name(self.data[offset]), offset)
-        result = self._decode_at(offset, depth)
+        try:
+            result = self._decode_at(offset, depth)
+        except Exception:
+            # Never leave the placeholder behind on failure: a later (shallower) root must be able to
+            # decode this offset again instead of silently getting an empty SimpleType.
+            del self._seen[offset]
+            raise
         self._seen[offset] = result
         if isinstance(result, (ArrayType, StructType)):
             self.counted.append(result)
@@ -236,21 +264,34 @@ class TypeDecoder:
         name = fc_name(code)
         if name == "FC_EMBEDDED_COMPLEX":
             inner = self.decode(reader.pos, depth + 1)
-            return (getattr(inner, "fc", name), getattr(inner, "element_size", 0) or getattr(inner, "memory_size", 0))
+            if isinstance(inner, StructType):
+                return inner.fc, inner.memory_size  # one element is the whole struct, not its embedded array
+            if isinstance(inner, ArrayType):
+                return inner.fc, inner.element_size
+            return getattr(inner, "fc", name), getattr(inner, "size", 0)
         if name in ("FC_RP", "FC_UP", "FC_OP", "FC_FP", "FC_POINTER"):
             return name, 0
         return name, base_size(name)
 
     def _pointer(self, name: str, offset: int, reader: ByteReader, depth: int):
-        reader.u8()  # pointer flags
-        code = self.data[reader.pos] if reader.pos < len(self.data) else 0
-        if fc_name(code) == "FC_EMBEDDED_COMPLEX" or is_array_fc(fc_name(code)) or is_struct_fc(fc_name(code)):
-            self.decode(reader.pos, depth + 1)
-        else:
-            target = reader.pos + reader.i16()
-            if 0 <= target < len(self.data):
-                self.decode(target, depth + 1)
+        flags = reader.u8()
+        if flags & _FC_SIMPLE_POINTER:
+            # ``FC_xP flags base_type FC_PAD``: the pointee is an inline base type, nothing to follow.
+            return SimpleType(name, offset, 0)
+        # ``FC_xP flags offset<2>``: the offset is relative to its own field.
+        at = reader.pos
+        target = at + reader.i16()
+        if 0 <= target < len(self.data):
+            self.decode(target, depth + 1)
         return SimpleType(name, offset, 0)
+
+    def _complex_correlation(self, reader: ByteReader) -> Optional[Correlation]:
+        """A bogus-array correlation; an all-0xFF descriptor means "none" (not conformant / not varying)."""
+        at = reader.pos
+        if bytes(self.data[at:at + 4]) == b"\xff\xff\xff\xff":
+            reader.skip(6 if self.robust else 4)
+            return None
+        return read_correlation(reader, self.robust)
 
     def _array(self, name: str, offset: int, reader: ByteReader, depth: int) -> ArrayType:
         reader.u8()  # alignment
@@ -280,8 +321,8 @@ class TypeDecoder:
             variance = read_correlation(reader, self.robust)
         elif name == "FC_BOGUS_ARRAY":
             reader.u16()  # number of fixed elements
-            conformance = read_correlation(reader, self.robust)
-            variance = read_correlation(reader, self.robust)
+            conformance = self._complex_correlation(reader)
+            variance = self._complex_correlation(reader)
         element_fc, element_bytes = self._element(reader, offset, depth)
         if not element_size:
             element_size = element_bytes
@@ -309,8 +350,11 @@ class TypeDecoder:
         if array_target is not None and 0 <= array_target < len(self.data):
             try:
                 inner = self.decode(array_target, depth + 1)
+            except LimitError:
+                raise  # a work cap is reported by the caller, never hidden as "no conformance"
             except ParseError:
                 inner = None
+                self.incomplete_structs.append(offset)
             if isinstance(inner, ArrayType):
                 conformance = inner.conformance
                 variance = inner.variance

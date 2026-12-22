@@ -13,7 +13,8 @@ from typing import Callable, Optional
 
 __all__ = [
     "MAX_DEPTH", "MAX_FINDINGS", "MAX_INTERFACES", "MAX_PROCS", "MAX_PARAMS", "MAX_TYPES", "MAX_OUTPUT_BYTES",
-    "MAX_SCAN_BYTES", "POLL_INTERVAL", "AnalysisCancelled", "LimitError", "ParseError", "cancel_poll",
+    "MAX_SCAN_BYTES", "MAX_TOTAL_PROCS", "MAX_TOTAL_TYPES", "POLL_INTERVAL", "AnalysisCancelled", "LimitError",
+    "ParseError", "cancel_poll",
 ]
 
 #: Deepest the type-graph walker recurses before it raises :class:`LimitError` (format strings can form cycles).
@@ -25,6 +26,9 @@ MAX_INTERFACES = 4096
 MAX_PROCS = 65536
 MAX_PARAMS = 4096
 MAX_TYPES = 1 << 20
+#: Per-analysis budgets over ALL interfaces together (the per-interface caps above would otherwise multiply).
+MAX_TOTAL_TYPES = 1 << 22
+MAX_TOTAL_PROCS = 1 << 20
 #: Hard cap on the characters a rendered report may hold.
 MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 #: Most bytes of a data section scanned for the interface signature in one window pass.

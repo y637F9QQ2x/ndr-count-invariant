@@ -235,3 +235,25 @@ def simple_image(is64: bool = True, robust: bool = False) -> bytes:
     extensions = bytes([0x01 if robust else 0x00]) + bytes(7 if is64 else 5)  # flags2 (HasNewCorrDesc) + the rest
     one = proc([off_carray, off_cvarray, off_struct], extensions=extensions)
     return build_pe([(bytes(type_fs), [one])], is64=is64)
+
+
+def pe_segments(image: bytes, base: Optional[int] = None) -> List[Tuple[int, int, int, int]]:
+    """``(start, length, data_offset, data_length)`` per section, as a PE loader maps ``image`` at ``base``.
+
+    ``base`` defaults to the header ImageBase; another value models a view opened at a custom base or
+    rebased.  Parsed straight from the headers the builder above writes.
+    """
+    pe_off = struct.unpack_from("<I", image, 0x3C)[0]
+    count = struct.unpack_from("<H", image, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", image, pe_off + 20)[0]
+    optional = pe_off + 24
+    magic = struct.unpack_from("<H", image, optional)[0]
+    header_base = (struct.unpack_from("<Q", image, optional + 24)[0] if magic == 0x20B
+                   else struct.unpack_from("<I", image, optional + 28)[0])
+    base = header_base if base is None else base
+    out = []
+    for index in range(count):
+        entry = optional + opt_size + 40 * index
+        vsize, rva, raw_size, raw_off = struct.unpack_from("<IIII", image, entry + 8)
+        out.append((base + rva, max(vsize, raw_size), raw_off, raw_size))
+    return out

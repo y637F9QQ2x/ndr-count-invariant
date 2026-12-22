@@ -350,6 +350,18 @@ def test_the_readme_credits_the_prior_art():
     assert "not affiliated with or endorsed by" in prior_art
 
 
+def test_the_prior_art_describes_others_by_what_they_do():
+    """Suite rule 9: say what this plugin adds, never what another project lacks."""
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+        readme = handle.read()
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    lowered = " ".join(prior_art.lower().split())
+    for phrase in ("none of them", "does not", "it is not", "not ndr-aware", ".net only", "no invariant verdict",
+                   "without a count/size", "decode only", "limited"):
+        assert phrase not in lowered, phrase
+    assert "delivers a different artifact" in lowered
+
+
 THIRD_PARTY_NOTICES = {
     ".github/PROVENANCE.md": "Copyright (c) <year> <copyright holders>",
     "tests/fake_binaryninja/PROVENANCE.md": "Copyright (c) 2015-2026 Vector 35 Inc",

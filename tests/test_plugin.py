@@ -12,7 +12,10 @@ from ndr_count_invariant.plugin import AnalyzeTask, CommentTask, ExportTask, Opt
 
 
 def _view():
-    return bn.BinaryView(b"\x00" * 16, raw=fx.simple_image(is64=True))
+    image = fx.simple_image(is64=True)
+    segments = [bn.Segment(start, length, data_length=data_length, data_offset=data_offset)
+                for start, length, data_offset, data_length in fx.pe_segments(image)]
+    return bn.BinaryView(b"\x00" * 16, raw=image, segments=segments)
 
 
 def test_options_defaults_without_registered_settings():
@@ -80,3 +83,20 @@ def test_show_report_can_be_disabled():
     reports_before = len(bn.REPORTS)
     assert task.completed
     assert len(bn.REPORTS) == reports_before  # no report shown
+
+
+def test_show_report_setting_matches_the_commands_that_show_one(tmp_path):
+    """D-D2: Export writes JSON and shows no report; the setting and README say so."""
+    before = len(bn.REPORTS)
+    task = ExportTask(_view(), str(tmp_path / "out.json"))
+    task.start()
+    assert task.completed and len(bn.REPORTS) == before
+    description = dict(plugin.SETTINGS)["showReport"]["description"]
+    assert "Check NDR Invariants" in description and "Comment Interfaces" in description
+    assert "after a command" not in description
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    line = " ".join(readme.split("`ndr_count_invariant.showReport`", 1)[1].split("\n\n", 1)[0].split())
+    assert "after a command" not in line and "Export Findings... writes its JSON file and shows no report" in line
+

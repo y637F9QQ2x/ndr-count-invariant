@@ -42,7 +42,7 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "title": "Show report",
         "type": "boolean",
         "default": True,
-        "description": "Show a Markdown report after a command.",
+        "description": "Show a Markdown report after Check NDR Invariants and Comment Interfaces.",
         "ignore": ["SettingsProjectScope", "SettingsResourceScope"],
     }),
 )

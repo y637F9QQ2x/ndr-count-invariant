@@ -60,7 +60,8 @@ Under `Settings > NDR Count-Invariant Checker`:
 - `ndr_count_invariant.scanFallback` (Scan the type format string when procedures do not decode): when an
   interface's procedure format string cannot be decoded, scan its type format string for array and
   counted-struct records so the invariants still run. Default on.
-- `ndr_count_invariant.showReport` (Show report): show a Markdown report after a command. Default on.
+- `ndr_count_invariant.showReport` (Show report): show a Markdown report after Check NDR Invariants and
+  Comment Interfaces (Export Findings... writes its JSON file and shows no report). Default on.
 
 ## Limitations
 
@@ -78,21 +79,19 @@ Under `Settings > NDR Count-Invariant Checker`:
 
 ## Prior art
 
-Several tools decode NDR format strings; none of them, as far as public releases show, asserts a
-memory-safety invariant over the decoded descriptors. This plugin credits them and reimplements the decode
-from the public documentation.
+Several tools decode NDR format strings. This plugin credits them and reimplements the decode from the
+public documentation.
 
 - [NtObjectManager / NtApiDotNet](https://github.com/googleprojectzero/sandbox-attacksurface-analysis-tools)
   by James Forshaw (Google Project Zero), Apache-2.0: parses the conformance and variance correlation
-  descriptors to reconstruct `size_is`/`length_is` types and print IDL. It reconstructs types; it does not
-  report a count/size overflow or offset-mismatch invariant, and it is Windows and .NET only.
+  descriptors to reconstruct `size_is`/`length_is` types and print IDL.
 - [mIDA](https://github.com/tenable/mIDA) by Nicolas Pouvesle (Tenable), BSD 3-Clause: recreates IDL from
-  NDR format strings in IDA. Decode only, no invariant verdict.
+  NDR format strings in IDA.
 - [VulnFanatic](https://github.com/Martyx00/VulnFanatic) by Martyx00: a Binary Ninja scanner for known C bug
-  classes over MLIL/SSA. It is not NDR-aware and does not parse MIDL format strings.
+  classes over MLIL/SSA.
 - [RPC Investigator](https://github.com/trailofbits/RpcInvestigator) by Trail of Bits, Apache-2.0, and
   [RpcView](https://github.com/silverf0x/RpcView) by silverf0x, GPL-3.0: enumerate RPC interfaces and decode
-  NDR to IDL or a fuzzing surface, without a count/size invariant verdict.
+  NDR to IDL or a fuzzing surface.
 
 This plugin shares the format-string decode machinery with those projects but delivers a different artifact:
 a ranked NDR count/size safety-invariant report. No code from these projects is used; this implementation

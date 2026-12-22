@@ -132,3 +132,160 @@ def test_optional_real_samples_smoke():
         if path.is_file():
             report = analyze_bytes(path.read_bytes())
             assert report.format in ("pe", "unknown")
+
+
+# --- regression: no silent drops (A-A4, A-A5) -----------------------------------------------------------------
+
+
+_BAD_PROC = bytes([0x00, 0x00]) + struct.pack("<HH", 0, 0x20) + bytes([0x99])  # explicit handle, bad FC
+
+
+def test_an_undecodable_procedure_and_parameter_root_are_noted():
+    # Root 0 is a conformant array; root 4 is an embedded-complex record pointing out of the type string.
+    type_fs = fx.carray(element_size=8) + bytes(3) + bytes([0x4C, 0x00]) + struct.pack("<h", 0x7000)
+    root_bad = len(fx.carray(element_size=8)) + 3
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([0, root_bad]), _BAD_PROC])]))
+    assert report.stats["procedures"] == 1
+    notes = [w for w in report.warnings if "could not be decoded" in w]
+    assert len(notes) == 1 and "1 of 2 procedures" in notes[0] and "1 of 2 parameter types" in notes[0]
+    assert any(f.invariant == "size-multiply-wrap" for f in report.findings)
+
+
+def test_an_incomplete_struct_array_description_is_noted():
+    header = bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x10)
+    type_fs = header + struct.pack("<h", 2) + bytes([0x4C, 0x00]) + struct.pack("<h", 0x7000)
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([0])])]))
+    assert any("conformance and variance are unknown, not absent" in w for w in report.warnings)
+
+
+def _three_proc_image():
+    procs = [fx.proc([0]), fx.proc([0]), fx.proc([0])]
+    image = bytearray(fx.build_pe([(fx.carray(element_size=8), procs)]))
+    size = len(procs[0])
+    table = struct.pack("<HHH", 0, size, 2 * size)
+    at = image.find(table)
+    assert at > 0 and image.find(table, at + 1) < 0
+    return image, at
+
+
+def test_a_corrupt_fmt_string_offset_skips_only_that_procedure():
+    """A-A5: one bad FmtStringOffset entry no longer hides every procedure after it."""
+    image, at = _three_proc_image()
+    struct.pack_into("<H", image, at + 2, 0xFFFF)  # past the proc format string (and the old summed bound)
+    from ndr_count_invariant.core.pe import parse_pe
+    from ndr_count_invariant.core.stub import locate
+
+    located = locate(parse_pe(bytes(image)))[0]
+    assert len(located.fmt_offsets) == 3 and located.unread_offsets == 1 and located.fmt_offsets[1] == 0xFFFF
+    report = analyze_bytes(bytes(image))
+    assert report.stats["procedures"] == 2
+    assert any("1 of its 3 procedure format-string offsets" in w and "at least 1 procedures" in w
+               for w in report.warnings)
+
+
+def test_an_offset_between_the_proc_and_the_summed_length_is_unread():
+    image, at = _three_proc_image()
+    from ndr_count_invariant.core.pe import parse_pe
+    from ndr_count_invariant.core.stub import locate
+
+    located = locate(parse_pe(bytes(image)))[0]
+    proc_len = len(located.proc_string)
+    value = proc_len + 1  # in range of type+proc bytes, out of range of the proc string the offsets index
+    assert value < proc_len + len(located.type_string) and value <= 0xFFFF
+    struct.pack_into("<H", image, at + 4, value)
+    located = locate(parse_pe(bytes(image)))[0]
+    assert located.unread_offsets == 1 and len(located.fmt_offsets) == 3
+
+
+# --- regression: cap warnings stay bounded (A-A6) -------------------------------------------------------------
+
+
+def test_many_cap_hits_yield_one_warning_per_interface(monkeypatch):
+    from ndr_count_invariant.core import fmt
+
+    monkeypatch.setattr(fmt, "MAX_DEPTH", -1)  # every root raises a LimitError at its own offset
+    type_fs = b"".join(fx.carray(element_size=8) for _ in range(40))
+    step = len(fx.carray(element_size=8))
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([i * step for i in range(40)])])]))
+    caps = [w for w in report.warnings if "work cap" in w]
+    assert len(caps) == 1 and "at 40 parameter roots" in caps[0] and "(at 0x" not in caps[0]
+
+
+def test_an_exhausted_decoder_stops_and_says_so(monkeypatch):
+    from ndr_count_invariant.core import fmt
+
+    monkeypatch.setattr(fmt, "MAX_TYPES", 2)
+    type_fs = b"".join(fx.carray(element_size=8) for _ in range(40))
+    step = len(fx.carray(element_size=8))
+    calls = {"n": 0}
+    real = fmt.TypeDecoder.decode
+
+    def counting(self, offset, depth=0):
+        calls["n"] += 1
+        return real(self, offset, depth)
+
+    monkeypatch.setattr(fmt.TypeDecoder, "decode", counting)
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([i * step for i in range(40)])])]))
+    caps = [w for w in report.warnings if "work cap" in w]
+    assert len(caps) == 1 and "remaining parameter roots were not decoded" in caps[0]
+    assert calls["n"] <= 3  # two records, then one capped attempt; the other roots are not retried
+
+
+def test_the_warning_list_dedups_in_constant_time():
+    notes = analyze._Notes()
+    for _ in range(3):
+        analyze._note(notes, "same")
+    analyze._note(notes, "other")
+    assert list(notes) == ["same", "other"] and "same" in notes and "missing" not in notes
+
+
+# --- regression: aliased interfaces and the per-analysis budget (A-A7) ----------------------------------------
+
+
+def _aliased_image():
+    blob = fx._Blob(fx.IMAGE_BASE_64)
+    iface_va = fx.build_interface(blob, fx.carray(element_size=8), [fx.proc([0])], True)
+    start = iface_va - blob.va(0)
+    alias = bytearray(blob.buf[start:start + 0x60])
+    alias[4:20] = bytes(range(16, 32))  # a different UUID, the same DispatchTable and InterpreterInfo
+    blob.add(bytes(alias), align=8)
+    return fx._dos_and_headers(True, bytes(blob.buf))
+
+
+def test_aliased_interfaces_are_decoded_once_and_both_reported(monkeypatch):
+    calls = {"n": 0}
+    real = analyze._analyze_interface
+
+    def counting(*args, **kwargs):
+        calls["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(analyze, "_analyze_interface", counting)
+    report = analyze_bytes(_aliased_image())
+    assert len(report.interfaces) == 2 and all(i.decoded for i in report.interfaces)
+    assert calls["n"] == 1
+    by_interface = {}
+    for finding in report.findings:
+        by_interface.setdefault((finding.interface_offset, finding.interface_uuid), []).append(finding.invariant)
+    keys = {(i.file_offset, i.uuid) for i in report.interfaces}
+    assert set(by_interface) == keys
+    first, second = (by_interface[k] for k in sorted(keys))
+    assert sorted(first) == sorted(second)
+    assert report.stats["procedures"] == 2
+
+
+def test_the_per_analysis_type_budget_skips_later_interfaces_with_a_warning(monkeypatch):
+    monkeypatch.setattr(analyze, "MAX_TOTAL_TYPES", 1)
+    image = fx.build_pe([(fx.carray(8), [fx.proc([0])]), (fx.cvarray(4, 0, 4), [fx.proc([0])])])
+    report = analyze_bytes(image)
+    assert len(report.interfaces) == 2
+    assert any("per-analysis work budget" in w and "at least 1 interfaces" in w for w in report.warnings)
+
+
+def test_the_per_analysis_procedure_budget_is_noted(monkeypatch):
+    monkeypatch.setattr(analyze, "MAX_TOTAL_PROCS", 1)
+    image = fx.build_pe([(fx.carray(8), [fx.proc([0]), fx.proc([0])])])
+    report = analyze_bytes(image)
+    assert report.stats["procedures"] == 1
+    assert any("budget of 1 procedures" in w and "at least 1 of its 2" in w for w in report.warnings)
+

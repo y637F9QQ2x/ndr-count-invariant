@@ -45,7 +45,7 @@ CLASS_METHODS = {
     ("plugin.py", "BackgroundTaskThread"): ["__init__", "run", "start"],
     ("binaryview.py", "BinaryView"): ["read", "get_comment_at", "set_comment_at", "undoable_transaction",
                                       "begin_undo_actions", "commit_undo_actions", "revert_undo_actions",
-                                      "show_markdown_report"],
+                                      "show_markdown_report", "get_address_for_data_offset"],
 }
 CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "end", "file"],

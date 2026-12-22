@@ -39,8 +39,12 @@ class LocatedInterface:
 
     For an NDR20 interface, ``proc_string`` and ``type_string`` are section-bounded
     views (offset 0 is each format string's start) and ``fmt_offsets`` are the
-    per-procedure offsets into ``proc_string``.  An NDR64 interface is reported with
-    ``decoded`` False and those fields empty.
+    per-procedure offsets into ``proc_string``; an entry that could not be read is
+    kept as ``-1`` and one past the proc string is kept as read, so the index stays the
+    procedure number (``unread_offsets`` counts both).  ``chain`` is the
+    ``(InterpreterInfo, DispatchTable)`` address pair the format strings were reached
+    through: interfaces with the same chain share the same format strings.  An NDR64
+    interface is reported with ``decoded`` False and those fields empty.
     """
 
     uuid: str
@@ -54,6 +58,8 @@ class LocatedInterface:
     proc_string: Optional[memoryview]
     type_string: Optional[memoryview]
     note: str = ""
+    unread_offsets: int = 0
+    chain: Tuple[int, ...] = ()
 
 
 def format_guid(raw: bytes) -> str:
@@ -104,8 +110,14 @@ def _format_types_offset(pe: PeFile) -> int:
 
 def _resolve_ndr20(pe: PeFile, interface_va: int,
                    tick: Optional[Callable[[], None]] = None
-                   ) -> Optional[Tuple[int, Tuple[int, ...], memoryview, memoryview]]:
-    """Follow the chain from an NDR20 interface; return ``(proc_count, fmt_offsets, proc_bytes, type_bytes)``."""
+                   ) -> Optional[Tuple[int, Tuple[int, ...], memoryview, memoryview, int, Tuple[int, int]]]:
+    """Follow the chain from an NDR20 interface.
+
+    Returns ``(proc_count, fmt_offsets, proc_bytes, type_bytes, unread, (interp, dispatch_table))``.
+    A FmtStringOffset entry that cannot be read (``-1``) or that points past the proc
+    format string is kept in place and counted in ``unread``, never silently dropped
+    together with every procedure after it.
+    """
     dispatch_field, interp_field = _interface_fields(pe)
     interp = pe.read_pointer(interface_va + interp_field)
     dispatch_table = pe.read_pointer(interface_va + dispatch_field)
@@ -128,19 +140,22 @@ def _resolve_ndr20(pe: PeFile, interface_va: int,
     if count is None or count == 0 or count > MAX_PROCS:
         return None
     offsets: List[int] = []
+    unread = 0
     for index in range(count):
         if tick is not None and index % _LOOP_TICK == 0:
             tick()
         entry = pe.read_va(fmt_offsets_va + 2 * index, 2)
         if entry is None:
-            break
+            offsets.append(-1)
+            unread += 1
+            continue
         value = entry[0] | (entry[1] << 8)
-        if value >= len(type_bytes) + len(proc_bytes):  # a wildly out-of-range offset means we lost the array
-            break
+        if value >= len(proc_bytes):  # the entries index the PROC format string only
+            unread += 1
         offsets.append(value)
-    if not offsets:
+    if unread >= len(offsets):  # not one usable entry: the chain was not really resolved
         return None
-    return count, tuple(offsets), proc_bytes, type_bytes
+    return count, tuple(offsets), proc_bytes, type_bytes, unread, (interp, dispatch_table)
 
 
 def _located(pe: PeFile, hit: int, syntax: str,
@@ -166,9 +181,9 @@ def _located(pe: PeFile, hit: int, syntax: str,
     if resolved is None:
         return LocatedInterface(uuid, version, syntax, interface_va, interface_offset, False, 0, (), None, None,
                                 note="NDR20 interface detected; its format-string chain could not be resolved")
-    count, offsets, proc_bytes, type_bytes = resolved
+    count, offsets, proc_bytes, type_bytes, unread, chain = resolved
     return LocatedInterface(uuid, version, syntax, interface_va, interface_offset, True, count, offsets,
-                            proc_bytes, type_bytes)
+                            proc_bytes, type_bytes, unread_offsets=unread, chain=chain)
 
 
 def locate(pe: PeFile, tick: Optional[Callable[[], None]] = None,

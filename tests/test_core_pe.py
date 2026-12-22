@@ -116,3 +116,30 @@ def test_implausible_section_count_and_table_overflow():
     struct.pack_into("<H", good, pe_off + 4 + 2, 50)  # plausible count, but the table runs off the end
     with pytest.raises(ParseError):
         parse_pe(bytes(good))
+
+
+def test_section_lookup_matches_a_first_match_linear_scan():
+    """A-A7: the bisect index keeps the table-order first-match semantics, overlapping sections included."""
+    import random
+
+    from ndr_count_invariant.core.pe import PeFile, PeSection
+
+    rng = random.Random(7)
+    for _ in range(50):
+        sections = tuple(PeSection(f"s{i}", rng.randrange(0, 0x400), rng.randrange(0, 0x100), 0,
+                                   rng.randrange(0, 0x100), 0) for i in range(rng.randrange(0, 12)))
+        pe = PeFile(memoryview(b""), True, 0, sections)
+        for rva in range(0, 0x520, 3):
+            expected = next((s for s in sections
+                             if s.virtual_address <= rva < s.virtual_address + s.mapped_size), None)
+            assert pe.section_at_rva(rva) is expected, (rva, sections)
+
+
+def test_section_lookup_with_many_sections():
+    from ndr_count_invariant.core.pe import MAX_SECTIONS, PeFile, PeSection
+
+    sections = tuple(PeSection(f"s{i}", 0x1000 * i, 0x1000, 0, 0x1000, 0) for i in range(MAX_SECTIONS))
+    pe = PeFile(memoryview(b""), True, 0, sections)
+    assert pe.section_at_rva(0x1000 * (MAX_SECTIONS - 1) + 5) is sections[-1]
+    assert pe.section_at_rva(0x1000 * MAX_SECTIONS) is None and pe.section_at_rva(-1) is None
+

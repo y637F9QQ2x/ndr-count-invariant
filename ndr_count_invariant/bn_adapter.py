@@ -129,26 +129,47 @@ def _strip(text: Optional[str]) -> str:
     return "\n".join(line for line in text.split("\n") if not line.startswith(COMMENT_PREFIX))
 
 
+def _view_address(bv, file_offset: int) -> Optional[int]:
+    """The view's address of a PE file offset (honours a custom or rebased image base), or ``None``.
+
+    The core's ``Interface.va`` is the PE header ImageBase plus the RVA, which is not where the
+    interface lives when the view was opened at another base or rebased; the file offset is exact.
+    """
+    try:
+        address = bv.get_address_for_data_offset(file_offset)
+    except Exception as exc:  # an API difference must not break the command
+        log("debug", f"could not map file offset {file_offset:#x} to an address: {exc}")
+        return None
+    return None if address is None else int(address)
+
+
 def comment_interfaces(bv, report: Report, *, cancelled: Optional[Callable[[], bool]] = None) -> int:
     """Comment each located interface's address with its finding count (one undo step)."""
     counts: dict = {}
     for finding in report.findings:
-        counts[finding.interface_uuid] = counts.get(finding.interface_uuid, 0) + 1
+        # Keyed by the exact interface (file offset), so interfaces that share a UUID are counted apart.
+        key = (finding.interface_offset, finding.interface_uuid)
+        counts[key] = counts.get(key, 0) + 1
     written = 0
     with _undo_group(bv):
         for item in report.interfaces:
             if cancelled is not None and cancelled():
                 raise AnalysisCancelled("cancelled while commenting")
-            total = counts.get(item.uuid, 0)
+            address = _view_address(bv, item.file_offset)
+            if address is None:
+                log("warn", f"interface {item.uuid} at file offset {item.file_offset:#x} is not mapped in this view; "
+                            "it was not commented")
+                continue
+            total = counts.get((item.file_offset, item.uuid), 0)
             line = (f"{COMMENT_PREFIX} RPC interface {item.uuid} v{item.version} ({item.syntax}): "
                     f"{total} potential count/size findings")
             try:
-                existing = bv.get_comment_at(item.va) or ""
+                existing = bv.get_comment_at(address) or ""
                 merged = _strip(existing)
                 merged = f"{merged}\n{line}" if merged else line
                 if merged != existing:
-                    bv.set_comment_at(item.va, merged)
+                    bv.set_comment_at(address, merged)
                     written += 1
             except Exception as exc:
-                log("warn", f"could not comment {item.va:#x}: {exc}")
+                log("warn", f"could not comment {address:#x}: {exc}")
     return written

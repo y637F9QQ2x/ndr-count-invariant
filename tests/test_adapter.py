@@ -47,9 +47,16 @@ def test_image_bytes_fallback_to_the_view():
     assert adapter.image_bytes(bv2)[:2] == b"MZ"
 
 
+def _mapped_view(image, base=None):
+    """A view that maps ``image``'s sections as a PE loader does, at the header ImageBase or at ``base``."""
+    segments = [bn.Segment(start, length, data_length=data_length, data_offset=data_offset)
+                for start, length, data_offset, data_length in fx.pe_segments(image, base)]
+    return bn.BinaryView(b"\x00" * 16, raw=image, segments=segments)
+
+
 def test_comment_interfaces_writes_and_is_idempotent():
     report = analyze_bytes(fx.simple_image())
-    bv = bn.BinaryView(b"\x00" * 16)
+    bv = _mapped_view(fx.simple_image())
     count = adapter.comment_interfaces(bv, report)
     assert count == len(report.interfaces)
     va = report.interfaces[0].va
@@ -59,8 +66,46 @@ def test_comment_interfaces_writes_and_is_idempotent():
 
 def test_comment_interfaces_keeps_other_comment_text():
     report = analyze_bytes(fx.simple_image())
-    bv = bn.BinaryView(b"\x00" * 16)
+    bv = _mapped_view(fx.simple_image())
     va = report.interfaces[0].va
     bv.set_comment_at(va, "user note")
     adapter.comment_interfaces(bv, report)
     assert "user note" in bv.get_comment_at(va) and "[ndr-count-invariant]" in bv.get_comment_at(va)
+
+
+def test_comment_interfaces_follow_a_rebased_view():
+    """B-B1: the comment goes to the view's address of the interface, not to header ImageBase + RVA."""
+    image = fx.simple_image()
+    report = analyze_bytes(image)
+    item = report.interfaces[0]
+    rebased = 0x180000000
+    bv = _mapped_view(image, base=rebased)
+    assert adapter.comment_interfaces(bv, report) == 1
+    expected = rebased + (item.va - fx.IMAGE_BASE_64)
+    assert expected != item.va
+    assert "[ndr-count-invariant]" in bv.get_comment_at(expected)
+    assert bv.get_comment_at(item.va) == ""  # nothing lands on the stale header address
+
+
+def test_comment_interfaces_skips_an_unmapped_interface_with_a_warning():
+    report = analyze_bytes(fx.simple_image())
+    bv = bn.BinaryView(b"\x00" * 16)  # no file-backed segment holds the interface
+    assert adapter.comment_interfaces(bv, report) == 0
+    assert bv.comments == {}
+    assert any(level == "warn" and "not mapped" in text for level, text, _logger in bn.LOG)
+
+
+def test_comment_counts_are_per_interface_not_per_uuid():
+    """B-B2: two interfaces with the same UUID each get only their own findings counted."""
+    fixed = bytes([0x1D, 0x03, 0x40, 0x00, fx.FC_ULONG])  # FC_SMFARRAY: no correlations, no findings
+    image = fx.build_pe([(fx.carray(element_size=8), [fx.proc([0])]), (fixed, [fx.proc([0])])])
+    report = analyze_bytes(image)
+    assert len(report.interfaces) == 2 and report.interfaces[0].uuid == report.interfaces[1].uuid
+    assert report.findings and {f.interface_offset for f in report.findings} == {report.interfaces[0].file_offset}
+    bv = _mapped_view(image)
+    assert adapter.comment_interfaces(bv, report) == 2
+    first, second = report.interfaces
+    first_comment = bv.get_comment_at(first.va)
+    second_comment = bv.get_comment_at(second.va)
+    assert f": {len(report.findings)} potential" in first_comment
+    assert ": 0 potential" in second_comment

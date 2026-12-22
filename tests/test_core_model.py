@@ -53,3 +53,14 @@ def test_proc_and_param_defaults():
     param = ProcParam(0, True, False, False, True, 12, "")
     proc = Procedure(0, 0, 0, (param,), False)
     assert proc.params[0].is_in and proc.params[0].type_offset == 12
+
+
+def test_unknown_correlation_kinds_are_not_client_settable():
+    """A-A2: only the known field-driven kinds are client-settable (an all-0xFF descriptor is not)."""
+    from ndr_count_invariant.core.model import Correlation
+
+    for kind in ("normal", "pointer", "top-level", "top-level-multid"):
+        assert Correlation(kind, "FC_ULONG", "none", 0).client_settable
+    for kind in ("constant", "unknown-0xf0", "unknown-0x30"):
+        assert not Correlation(kind, "FC_ULONG", "none", 0).client_settable
+

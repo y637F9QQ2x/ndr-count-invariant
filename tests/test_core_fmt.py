@@ -135,8 +135,9 @@ def test_decode_embedded_complex_and_pointers():
     ec = bytes([0x4C, 0x00]) + struct.pack("<h", 2) + arr  # FC_EMBEDDED_COMPLEX -> the array right after
     result = _decode(ec)
     assert isinstance(result, ArrayType) and result.element_size == 4
-    pointer_inline = bytes([0x12, 0x08]) + arr  # FC_UP, flags, then an inline array
-    decoder = TypeDecoder(memoryview(pointer_inline), False)
+    # -Oicf has no inline-pointee form: a non-simple pointer is ``FC_UP flags offset<2>`` (relative to the field).
+    pointer_to_array = bytes([0x12, 0x00]) + struct.pack("<h", 2) + arr  # FC_UP, flags 0, offset -> the array
+    decoder = TypeDecoder(memoryview(pointer_to_array), False)
     assert isinstance(decoder.decode(0), SimpleType)  # the pointer itself is simple
     assert any(isinstance(r, ArrayType) for r in decoder.counted)  # the target array was decoded
     pointer_ref = bytes([0x12, 0x08]) + struct.pack("<h", 2) + bytes([fx.FC_ULONG])
@@ -212,3 +213,145 @@ def test_scan_records_finds_array_and_struct_opcodes():
     tfs = bytes([fx.FC_ULONG]) + fx.carray(8) + fx.conformant_struct(fx.carray(2))
     offsets = list(scan_records(memoryview(tfs), False))
     assert 1 in offsets  # the FC_CARRAY after the leading base type
+
+
+# --- regression: pointer descriptors (A-A1) ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("delta", list(range(0x15, 0x22)) + [0x4C])
+def test_pointer_offset_whose_low_byte_looks_like_an_opcode_is_followed(delta):
+    """``12 00 <delta>``: the low offset byte equals an array/struct/embedded-complex opcode; it is an offset."""
+    filler = bytes(delta - 2)  # from the offset field (at 2) to the target
+    tfs = bytes([0x12, 0x00]) + struct.pack("<h", delta) + filler + fx.carray(element_size=8, conf_offset=4)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), SimpleType)
+    offsets = [r.offset for r in decoder.counted]
+    assert offsets == [2 + delta], offsets  # the real pointee only; nothing decoded at the offset field
+    assert decoder.counted[0].element_size == 8 and decoder.counted[0].conformance.offset == 4
+
+
+def test_simple_pointer_has_an_inline_base_type_and_follows_nothing():
+    """``11 08 08 5c`` (FC_RP, FC_SIMPLE_POINTER, FC_LONG, FC_PAD): the base type and pad are not an offset."""
+    tfs = bytes([0x11, 0x08, fx.FC_LONG, fx.FC_PAD])
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), SimpleType) and decoder.counted == [] and decoder.records == 1
+    # Read as an i16 the inline ``FC_LONG 00`` would be +8 and land on this unrelated array: never decoded.
+    tfs = bytes([0x11, 0x08, fx.FC_LONG, 0x00]) + bytes(6) + fx.carray(element_size=8)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    decoder.decode(0)
+    assert decoder.counted == [] and decoder.records == 1
+
+
+# --- regression: non-conformant / non-varying complex arrays (A-A2) -------------------------------------------
+
+
+@pytest.mark.parametrize("robust", [False, True])
+def test_bogus_array_all_ff_descriptors_mean_no_correlation(robust):
+    none = b"\xff\xff\xff\xff" + (b"\x00\x00" if robust else b"")
+    tfs = bytes([fx.FC_BOGUS_ARRAY, 0x07]) + struct.pack("<H", 4) + none + none + bytes([fx.FC_HYPER])
+    array = _decode(tfs, robust=robust)
+    assert array.conformance is None and array.variance is None and array.element_size == 8
+    assert array.element_fc == "FC_HYPER"  # the descriptor length was consumed correctly
+    from ndr_count_invariant.core.invariants import array_findings
+
+    assert array_findings(array) == []
+
+
+def test_bogus_array_with_conformance_only_keeps_it():
+    none = b"\xff\xff\xff\xff"
+    tfs = (bytes([fx.FC_BOGUS_ARRAY, 0x07]) + struct.pack("<H", 0) + fx.correlation(fx.FC_ULONG, 8) + none
+           + bytes([fx.FC_HYPER]))
+    array = _decode(tfs)
+    assert array.conformance is not None and array.conformance.offset == 8 and array.variance is None
+
+
+# --- regression: decoder cache poisoning (A-A3) -----------------------------------------------------------
+
+
+def test_failed_decode_does_not_poison_the_cache(monkeypatch):
+    chain = bytes([0x4C, 0x00]) + struct.pack("<h", 2)  # each embedded-complex record points 4 bytes ahead
+    tfs = chain * 3 + fx.carray(element_size=8)  # 0 -> 4 -> 8 -> the array at 12
+    monkeypatch.setattr(fmt, "MAX_DEPTH", 2)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    with pytest.raises(LimitError):
+        decoder.decode(0)  # the array sits at depth 3
+    # Rooted at depth 0 the same records decode: no placeholder was left behind by the failed walk.
+    result = decoder.decode(8)
+    assert isinstance(result, ArrayType) and result.offset == 12
+    assert isinstance(decoder.decode(4), ArrayType)
+
+
+def test_cycle_placeholder_still_breaks_recursion():
+    tfs = bytes([0x4C, 0x00]) + struct.pack("<h", -2)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert decoder.decode(0) is decoder.decode(0) and decoder.records == 1
+
+
+# --- regression: struct array description failures (A-A4) --------------------------------------------------
+
+
+def test_struct_with_an_undecodable_array_description_is_recorded():
+    # FC_CSTRUCT whose array offset lands on an embedded-complex record pointing far out of range.
+    header = bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x10)
+    tfs = header + struct.pack("<h", 2) + bytes([0x4C, 0x00]) + struct.pack("<h", 0x7000)
+    decoder = TypeDecoder(memoryview(tfs), False)
+    result = decoder.decode(0)
+    assert isinstance(result, StructType) and result.conformance is None
+    assert decoder.incomplete_structs == [0]
+
+
+def test_struct_does_not_swallow_a_work_cap(monkeypatch):
+    monkeypatch.setattr(fmt, "MAX_DEPTH", 0)
+    decoder = TypeDecoder(memoryview(fx.conformant_struct(fx.carray(element_size=2))), False)
+    with pytest.raises(LimitError):
+        decoder.decode(0)
+    assert decoder.incomplete_structs == []
+
+
+# --- regression: element size of an embedded struct element (A-A8) -----------------------------------------
+
+
+def test_array_of_embedded_structs_uses_the_struct_memory_size():
+    head = bytes([fx.FC_BOGUS_ARRAY, 0x07]) + struct.pack("<H", 0) + fx.correlation(fx.FC_ULONG, 0)
+    head += b"\xff\xff\xff\xff"
+    element = bytes([0x4C, 0x00]) + struct.pack("<h", 2)  # -> the struct right after
+    inner = fx.conformant_struct(fx.carray(element_size=2), memory_size=0x40)
+    array = _decode(head + element + inner)
+    assert array.element_fc == "FC_CSTRUCT" and array.element_size == 0x40
+    from ndr_count_invariant.core.invariants import array_findings
+
+    wraps = [f for f in array_findings(array) if f.invariant == "size-multiply-wrap"]
+    assert wraps and wraps[0].severity == "high" and wraps[0].element_size == 0x40
+
+
+def test_array_of_embedded_simple_elements_uses_their_size():
+    tfs = (bytes([fx.FC_BOGUS_ARRAY, 0x07]) + struct.pack("<H", 0) + fx.correlation(fx.FC_ULONG, 0)
+           + b"\xff\xff\xff\xff" + bytes([0x4C, 0x00]) + struct.pack("<h", 2) + bytes([fx.FC_HYPER]))
+    assert _decode(tfs).element_size == 8
+
+
+# --- regression: decoder budget and cancellation (A-A7) -----------------------------------------------------
+
+
+def test_decoder_limit_and_tick(monkeypatch):
+    chain = bytes([0x4C, 0x00]) + struct.pack("<h", 2)
+    tfs = chain * 4 + bytes([fx.FC_ULONG])
+    with pytest.raises(LimitError):
+        TypeDecoder(memoryview(tfs), False, limit=2).decode(0)
+    limited = TypeDecoder(memoryview(tfs), False, limit=0)
+    assert limited.exhausted and limited.cap == 0
+    monkeypatch.setattr(fmt, "_DECODE_TICK", 1)
+    calls = []
+    TypeDecoder(memoryview(tfs), False, tick=lambda: calls.append(1)).decode(0)
+    assert len(calls) == 5
+
+    from ndr_count_invariant.core.errors import AnalysisCancelled
+
+    def stop():
+        raise AnalysisCancelled("stop")
+
+    decoder = TypeDecoder(memoryview(tfs), False, tick=stop)
+    with pytest.raises(AnalysisCancelled):
+        decoder.decode(0)
+    assert decoder._seen == {}  # nothing left half-decoded
+

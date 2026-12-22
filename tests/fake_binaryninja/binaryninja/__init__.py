@@ -518,10 +518,11 @@ def auto_symbol(sym_type: SymbolType, addr: int, name: str) -> CoreSymbol:
 class Segment:
     def __init__(self, start: int, length: int,
                  flags: int = SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable,
-                 data_length: Optional[int] = None) -> None:
+                 data_length: Optional[int] = None, data_offset: Optional[int] = None) -> None:
         self._start = start
         self._length = length
         self._data_length = length if data_length is None else data_length  # test setup: the file-backed part
+        self._data_offset = data_offset  # test setup: the file offset backing ``start`` (None: not file-backed)
         self.flags = int(flags)
 
     @property
@@ -539,6 +540,10 @@ class Segment:
     @property
     def data_length(self) -> int:
         return self._data_length
+
+    @property
+    def data_offset(self) -> int:
+        return 0 if self._data_offset is None else self._data_offset
 
     @property
     def executable(self) -> bool:
@@ -792,6 +797,14 @@ class BinaryView:
         lo = max(addr, self._start) - self._start
         hi = min(addr + length, self.end) - self._start
         return bytes(self._data[lo:hi]) if hi > lo and addr >= self._start else b""
+
+    def get_address_for_data_offset(self, offset: int) -> Optional[int]:
+        """The address of the first file-backed segment that contains file ``offset`` (as the real API)."""
+        for segment in self._segments:
+            base = segment._data_offset
+            if base is not None and base <= offset < base + segment.data_length:
+                return segment.start + (offset - base)
+        return None
 
     def write(self, addr: int, data: bytes, except_on_relocation: bool = True) -> int:
         offset = addr - self._start
