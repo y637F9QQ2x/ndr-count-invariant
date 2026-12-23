@@ -367,3 +367,77 @@ def test_interfaces_carry_their_server_routine_addresses():
     report = analyze_bytes(fx._dos_and_headers(True, bytes(blob.buf)))
     assert report.interfaces[0].handlers == (0x140005000, 0x140005100)
     assert analyze_bytes(fx.simple_image()).interfaces[0].handlers == ()
+
+
+# --- fix-in regressions (2026-12-23) --------------------------------------------------------------------------
+
+
+def _failing_root_then_carray():
+    """An FC_SMFARRAY whose FC_PP pointee (an FC_CARRAY) decodes before its element description fails.
+
+    Layout: SMFARRAY header(4) | FC_PP NO_REPEAT layout(13, FC_UP -> the CARRAY) | element FC_EMBEDDED_COMPLEX
+    with an out-of-range offset(4) | the CARRAY(9).  Returns ``(type_fs, carray_offset)``.
+    """
+    field_at = 4 + 10
+    carray_at = 4 + 13 + 4
+    layout = (bytes([0x4B, fx.FC_PAD, 0x46, fx.FC_PAD]) + struct.pack("<HH", 0, 0)
+              + bytes([0x12, 0x00]) + struct.pack("<h", carray_at - field_at) + bytes([fx.FC_END]))
+    head = bytes([0x1D, 0x07]) + struct.pack("<H", 0x40)
+    element = bytes([0x4C, 0x00]) + struct.pack("<h", 0x7000)
+    type_fs = head + layout + element + fx.carray(element_size=8)
+    assert len(head + layout + element) == carray_at
+    return type_fs, carray_at
+
+
+def test_pointees_decoded_under_a_failing_root_are_still_reported():
+    type_fs, carray_at = _failing_root_then_carray()
+    alone = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([carray_at])])]))
+    assert [(f.invariant, f.type_offset) for f in alone.findings] == [("size-multiply-wrap", carray_at)]
+    both = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([0]), fx.proc([carray_at])])]))
+    assert [(f.invariant, f.type_offset) for f in both.findings] == [("size-multiply-wrap", carray_at)]
+    assert any("1 of 2 parameter types could not be decoded" in w for w in both.warnings)
+
+
+def test_a_struct_reached_after_a_failing_root_memoized_its_array_is_reported():
+    type_fs, carray_at = _failing_root_then_carray()
+    struct_at = len(type_fs)
+    type_fs += bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<h", carray_at - (struct_at + 4))
+    type_fs += bytes([fx.FC_END])
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([0]), fx.proc([struct_at])])]))
+    offsets = {f.type_offset for f in report.findings}
+    assert carray_at in offsets and struct_at in offsets
+
+
+def test_every_struct_sharing_one_array_description_is_reported():
+    shared = fx.carray(element_size=8)
+    first = bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<h", 2 + 1) + bytes([fx.FC_END])
+    array_at = len(first)
+    second_at = array_at + len(shared)
+    second = (bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x20)
+              + struct.pack("<h", array_at - (second_at + 4)) + bytes([fx.FC_END]))
+    type_fs = first + shared + second
+    report = analyze_bytes(fx.build_pe([(type_fs, [fx.proc([0, second_at])])]))
+    by_offset = {(f.type_fc, f.type_offset) for f in report.findings}
+    assert ("FC_CARRAY", array_at) in by_offset and ("FC_CSTRUCT", second_at) in by_offset
+    assert ("FC_CSTRUCT", 0) not in by_offset  # the first struct is named by the array finding instead
+    named = [f for f in report.findings if f.type_offset == array_at]
+    assert named and all("(embedded in FC_CSTRUCT at type offset 0x0)" in f.detail for f in named)
+
+
+def test_a_struct_whose_array_was_reported_first_on_its_own_is_still_reported():
+    shared = fx.carray(element_size=8)
+    struct_at = len(shared)
+    wrapper = (bytes([fx.FC_CSTRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<h", -(struct_at + 4))
+               + bytes([fx.FC_END]))
+    report = analyze_bytes(fx.build_pe([(shared + wrapper, [fx.proc([0]), fx.proc([struct_at])])]))
+    offsets = {f.type_offset for f in report.findings}
+    assert offsets == {0, struct_at}
+
+
+def test_the_scan_fallback_reports_pointees_of_a_failing_candidate():
+    type_fs, carray_at = _failing_root_then_carray()
+    report = analyze_bytes(fx.build_pe([(type_fs, [_BAD_PROC])]))
+    assert report.stats["procedures"] == 0
+    # The scan runs over the whole rest of the section, so other candidates may report too.
+    assert ("size-multiply-wrap", carray_at, -1) in [(f.invariant, f.type_offset, f.param_index)
+                                                     for f in report.findings]

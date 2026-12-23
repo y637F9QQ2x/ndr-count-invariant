@@ -127,3 +127,30 @@ def test_image_bytes_cap_is_reported_not_silent():
     quiet = []
     adapter.image_bytes(bv, notes=quiet)
     assert quiet == []
+
+
+def _failing_read(addr, length):
+    raise RuntimeError("read failed")
+
+
+def test_a_failed_read_adds_no_cap_note():
+    pe = fx.simple_image()
+    bv = bn.BinaryView(pe, start=0)
+    bv.read = _failing_read
+    notes = []
+    assert adapter.image_bytes(bv, max_bytes=0x100, notes=notes) == b""
+    assert notes == []
+
+
+def test_only_the_returned_views_cap_note_is_kept():
+    pe = fx.simple_image()
+    own = pe + bytes(0x200)  # a different length, so each view's cap note differs
+    bv = bn.BinaryView(own, start=0, raw=pe)
+    bv.file.raw.read = _failing_read  # the Raw view fails: the view's own bytes are used
+    notes = []
+    data = adapter.image_bytes(bv, max_bytes=0x100, notes=notes)
+    assert len(data) == 0x100 and len(notes) == 1 and f"the view is {len(own)} bytes" in notes[0]
+    raw_ok = bn.BinaryView(b"\x00" * 0x400, start=0, raw=pe)  # the Raw view is used: only its note is kept
+    notes = []
+    data = adapter.image_bytes(raw_ok, max_bytes=0x100, notes=notes)
+    assert data[:2] == b"MZ" and len(notes) == 1 and f"the view is {len(pe)} bytes" in notes[0]

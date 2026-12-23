@@ -65,6 +65,8 @@ class AnalysisOptions:
 class _Accumulator:
     findings: List[Finding] = field(default_factory=list)
     emitted: set = field(default_factory=set)
+    #: ``(interface_offset, uuid, array_offset, (struct fc, struct offset))`` of every struct an array finding names.
+    named: set = field(default_factory=set)
     truncated: bool = False
 
     def add(self, interface_uuid: str, new: List[Finding], interface_offset: int = -1) -> None:
@@ -111,8 +113,10 @@ def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: in
              acc: _Accumulator, interface_offset: int = -1, params: Tuple[ProcParam, ...] = ()) -> None:
     """Run the invariants over every array/struct the decoder produced since index ``start``.
 
-    A counted struct whose embedded array description decoded is not reported on its own: the
-    array carries the same correlations, so its finding stands for both and names the struct.
+    A counted struct whose embedded array description decoded is not reported on its own when
+    the array's finding names it: the array carries the same correlations, so its finding stands
+    for both.  A struct the array finding does not name (a second struct sharing the array
+    description, or an array reported before the struct was reached) is reported itself.
     """
     stack = _stack_params(params) if params else None
     for record in decoder.counted[start:]:
@@ -122,9 +126,11 @@ def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: in
             if enclosing is not None:
                 suffix = f" (embedded in {enclosing[0]} at type offset {enclosing[1]:#x})"
                 found = [replace(f, detail=f.detail + suffix) for f in found]
+                acc.named.add((interface_offset, uuid, record.offset, enclosing))
             acc.add(uuid, found, interface_offset)
         elif isinstance(record, StructType):
-            if record.array_offset >= 0:
+            if (record.array_offset >= 0
+                    and (interface_offset, uuid, record.array_offset, (record.fc, record.offset)) in acc.named):
                 continue  # reported once, through its embedded array record
             acc.add(uuid, invariants.struct_findings(record, uuid, proc_num, param_index, stack_params=stack),
                     interface_offset)
@@ -211,6 +217,9 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
                 continue
             except ParseError:
                 failed_roots += 1
+                # The root failed, but the records it decoded before failing are complete and memoized:
+                # a later root that reaches them gets the memo, so report them now or never.
+                _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
                 continue
             rooted = True
             _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
@@ -246,6 +255,7 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
                 continue
             except ParseError:
                 scan_failed += 1
+                _collect(scan_decoder, uuid, 0, -1, before, acc, where)  # its completed records, as above
                 continue
             _collect(scan_decoder, uuid, 0, -1, before, acc, where)
         _cap_note(warnings, uuid, scan_reasons, scan_hits, "scanned type records")

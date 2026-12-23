@@ -571,3 +571,10 @@ def test_a_work_cap_inside_a_pointee_walk_still_propagates(monkeypatch):
     decoder = TypeDecoder(memoryview(fx.unicode_string_type()), False)
     with pytest.raises(LimitError):
         decoder.decode(0)
+
+
+def test_pointer_members_without_a_pointer_layout_are_recorded():
+    members = bytes([fx.FC_LONG, fmt.FC_POINTER, fx.FC_END])
+    tfs = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10) + struct.pack("<hh", 0, 0) + members
+    decoder = TypeDecoder(memoryview(tfs), False)
+    assert isinstance(decoder.decode(0), StructType) and decoder.incomplete_pointees == [0]

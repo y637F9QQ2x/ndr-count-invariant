@@ -393,6 +393,8 @@ class TypeDecoder:
             elif code not in _SINGLE_MEMBER_CODES:
                 raise ParseError("unknown struct member", reader.pos - 1)
         if pointer_layout is None:
+            if pointers:  # pointer members but no pointer layout: their pointees cannot be reached
+                self.incomplete_pointees.append(offset)
             return
         for index in range(pointers):  # one 4-byte pointer description per FC_POINTER member, in order
             if not self._follow_pointer(pointer_layout + 4 * index, depth, offset):
