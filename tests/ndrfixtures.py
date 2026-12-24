@@ -90,9 +90,9 @@ def conformant_struct(array_record: bytes, memory_size: int = 0x10, robust: bool
 def bogus_struct(array_record: bytes, memory_size: int = 0x10, pointer_layout: bytes = b"") -> bytes:
     """An FC_BOGUS_STRUCT in the real -Oicf ABI.
 
-    The FIRST short after ``memory_size`` is the offset to the conformant/varying
+    The first short after ``memory_size`` is the offset to the conformant/varying
     array description (``array_record``, appended after the member layout); the
-    SECOND short is the offset to the pointer layout, 0 unless ``pointer_layout``
+    second short is the offset to the pointer layout, 0 unless ``pointer_layout``
     is given.  Both offsets are relative to their own field.
     """
     header = bytes([FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", memory_size)

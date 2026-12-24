@@ -134,7 +134,7 @@ def test_optional_real_samples_smoke():
             assert report.format in ("pe", "unknown")
 
 
-# --- regression: no silent drops (A-A4, A-A5) -----------------------------------------------------------------
+# --- regression: no silent drops ------------------------------------------------------------------------------
 
 
 _BAD_PROC = bytes([0x00, 0x00]) + struct.pack("<HH", 0, 0x20) + bytes([0x99])  # explicit handle, bad FC
@@ -169,9 +169,9 @@ def _three_proc_image():
 
 
 def test_a_corrupt_fmt_string_offset_skips_only_that_procedure():
-    """A-A5: one bad FmtStringOffset entry no longer hides every procedure after it."""
+    """One bad FmtStringOffset entry hides no procedure after it."""
     image, at = _three_proc_image()
-    struct.pack_into("<H", image, at + 2, 0xFFFF)  # past the proc format string (and the old summed bound)
+    struct.pack_into("<H", image, at + 2, 0xFFFF)  # past the proc format string
     from ndr_count_invariant.core.pe import parse_pe
     from ndr_count_invariant.core.stub import locate
 
@@ -197,7 +197,7 @@ def test_an_offset_between_the_proc_and_the_summed_length_is_unread():
     assert located.unread_offsets == 1 and len(located.fmt_offsets) == 3
 
 
-# --- regression: cap warnings stay bounded (A-A6) -------------------------------------------------------------
+# --- regression: cap warnings stay bounded --------------------------------------------------------------------
 
 
 def test_many_cap_hits_yield_one_warning_per_interface(monkeypatch):
@@ -239,7 +239,7 @@ def test_the_warning_list_dedups_in_constant_time():
     assert list(notes) == ["same", "other"] and "same" in notes and "missing" not in notes
 
 
-# --- regression: aliased interfaces and the per-analysis budget (A-A7) ----------------------------------------
+# --- regression: aliased interfaces and the per-analysis budget -----------------------------------------------
 
 
 def _aliased_image():
@@ -291,7 +291,7 @@ def test_the_per_analysis_procedure_budget_is_noted(monkeypatch):
 
 
 
-# --- reviewed improvements (2026-12-23) -----------------------------------------------------------------------
+# --- correlation layouts, one report per correlation, pointees and server routines ----------------------------
 
 
 def _robust_ext(flags2: int) -> bytes:
@@ -369,7 +369,7 @@ def test_interfaces_carry_their_server_routine_addresses():
     assert analyze_bytes(fx.simple_image()).interfaces[0].handlers == ()
 
 
-# --- fix-in regressions (2026-12-23) --------------------------------------------------------------------------
+# --- regression: failing roots and shared struct arrays -------------------------------------------------------
 
 
 def _failing_root_then_carray():

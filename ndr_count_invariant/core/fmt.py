@@ -525,10 +525,10 @@ class TypeDecoder:
             at = reader.pos
             array_target = at + reader.i16()
         elif name == "FC_BOGUS_STRUCT":
-            # -Oicf ABI: the FIRST short after memory_size is the offset to the conformant/varying
-            # array description (0 when there is none); the SECOND is the offset to the pointer
+            # -Oicf ABI: the first short after memory_size is the offset to the conformant/varying
+            # array description (0 when there is none); the second is the offset to the pointer
             # layout (one 4-byte pointer description per FC_POINTER member).  Both are relative to
-            # their own field.  (Earlier code read these in the reverse order.)
+            # their own field.
             at = reader.pos
             delta = reader.i16()  # offset to the conformant/varying array description, or 0
             array_target = at + delta if delta else None

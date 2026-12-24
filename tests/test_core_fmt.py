@@ -95,18 +95,18 @@ def test_decode_conformant_and_bogus_struct():
     result = _decode(struct_tfs)
     assert isinstance(result, StructType) and result.fc == "FC_CSTRUCT"
     assert result.element_size == 2 and result.conformance is not None
-    # FC_BOGUS_STRUCT in the real -Oicf ABI: the FIRST short is the conformant-array offset.
+    # FC_BOGUS_STRUCT in the real -Oicf ABI: the first short is the conformant-array offset.
     bogus = _decode(fx.bogus_struct(fx.carray(element_size=4, conf_offset=0)))
     assert bogus.fc == "FC_BOGUS_STRUCT" and bogus.element_size == 4 and bogus.conformance is not None
 
 
 def test_bogus_struct_uses_the_first_offset_as_the_array_description():
-    """Real-ABI layout (the finding's failing input): first short = conformant-array offset, second = pointer layout.
+    """Real -Oicf layout: first short = conformant-array offset, second = pointer layout.
 
-    An earlier revision read these two shorts in the reverse order, so a bogus struct that carries a
-    conformant array but no pointer layout (second short 0) decoded no array and emitted nothing.
+    A bogus struct that carries a conformant array but no pointer layout (second short 0) must still
+    decode its array.
     """
-    # Hand-built to match the finding: memory_size, array offset, pointer-layout offset 0, then the FC_CARRAY.
+    # Built by hand: memory_size, array offset, pointer-layout offset 0, then the FC_CARRAY.
     header = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10)
     member = bytes([fx.FC_END])
     arr = fx.carray(element_size=8, conf_offset=5)
@@ -118,7 +118,7 @@ def test_bogus_struct_uses_the_first_offset_as_the_array_description():
 
 
 def test_bogus_struct_ignores_the_pointer_layout_offset():
-    """The SECOND short (pointer layout) must not be mistaken for the array description."""
+    """The second short (pointer layout) must not be mistaken for the array description."""
     # First short 0 (no conformant array); second short points at FC_UP pointer-layout bytes.
     header = bytes([fx.FC_BOGUS_STRUCT, 0x07]) + struct.pack("<H", 0x10)
     member = bytes([fx.FC_END])
@@ -215,7 +215,7 @@ def test_scan_records_finds_array_and_struct_opcodes():
     assert 1 in offsets  # the FC_CARRAY after the leading base type
 
 
-# --- regression: pointer descriptors (A-A1) ---------------------------------------------------------------
+# --- regression: pointer descriptors ----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("delta", list(range(0x15, 0x22)) + [0x4C])
@@ -242,7 +242,7 @@ def test_simple_pointer_has_an_inline_base_type_and_follows_nothing():
     assert decoder.counted == [] and decoder.records == 1
 
 
-# --- regression: non-conformant / non-varying complex arrays (A-A2) -------------------------------------------
+# --- regression: non-conformant / non-varying complex arrays --------------------------------------------------
 
 
 @pytest.mark.parametrize("robust", [False, True])
@@ -265,7 +265,7 @@ def test_bogus_array_with_conformance_only_keeps_it():
     assert array.conformance is not None and array.conformance.offset == 8 and array.variance is None
 
 
-# --- regression: decoder cache poisoning (A-A3) -----------------------------------------------------------
+# --- regression: decoder cache poisoning ------------------------------------------------------------------
 
 
 def test_failed_decode_does_not_poison_the_cache(monkeypatch):
@@ -287,7 +287,7 @@ def test_cycle_placeholder_still_breaks_recursion():
     assert decoder.decode(0) is decoder.decode(0) and decoder.records == 1
 
 
-# --- regression: struct array description failures (A-A4) --------------------------------------------------
+# --- regression: struct array description failures ---------------------------------------------------------
 
 
 def test_struct_with_an_undecodable_array_description_is_recorded():
@@ -308,7 +308,7 @@ def test_struct_does_not_swallow_a_work_cap(monkeypatch):
     assert decoder.incomplete_structs == []
 
 
-# --- regression: element size of an embedded struct element (A-A8) -----------------------------------------
+# --- regression: element size of an embedded struct element ------------------------------------------------
 
 
 def test_array_of_embedded_structs_uses_the_struct_memory_size():
@@ -330,7 +330,7 @@ def test_array_of_embedded_simple_elements_uses_their_size():
     assert _decode(tfs).element_size == 8
 
 
-# --- regression: decoder budget and cancellation (A-A7) -----------------------------------------------------
+# --- regression: decoder budget and cancellation ------------------------------------------------------------
 
 
 def test_decoder_limit_and_tick(monkeypatch):

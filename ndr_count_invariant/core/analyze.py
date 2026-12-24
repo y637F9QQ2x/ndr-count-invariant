@@ -26,7 +26,7 @@ _LOOP_TICK = 1024
 
 
 def _note(warnings: Optional[List[str]], message: str) -> None:
-    """Record a non-silent truncation/partial-result note once (the suite no-silent-truncation rule)."""
+    """Record a truncation or partial-result note once, so a cap never drops data without a record."""
     if warnings is not None and message not in warnings:
         warnings.append(message)
 

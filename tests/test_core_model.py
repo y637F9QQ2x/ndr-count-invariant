@@ -56,7 +56,7 @@ def test_proc_and_param_defaults():
 
 
 def test_unknown_correlation_kinds_are_not_client_settable():
-    """A-A2: only the known field-driven kinds are client-settable (an all-0xFF descriptor is not)."""
+    """Only the known field-driven kinds are client-settable (an all-0xFF descriptor is not)."""
     from ndr_count_invariant.core.model import Correlation
 
     for kind in ("normal", "pointer", "top-level", "top-level-multid"):

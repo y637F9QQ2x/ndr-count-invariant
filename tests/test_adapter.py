@@ -74,7 +74,7 @@ def test_comment_interfaces_keeps_other_comment_text():
 
 
 def test_comment_interfaces_follow_a_rebased_view():
-    """B-B1: the comment goes to the view's address of the interface, not to header ImageBase + RVA."""
+    """The comment goes to the view's address of the interface, not to header ImageBase + RVA."""
     image = fx.simple_image()
     report = analyze_bytes(image)
     item = report.interfaces[0]
@@ -96,7 +96,7 @@ def test_comment_interfaces_skips_an_unmapped_interface_with_a_warning():
 
 
 def test_comment_counts_are_per_interface_not_per_uuid():
-    """B-B2: two interfaces with the same UUID each get only their own findings counted."""
+    """Two interfaces with the same UUID each get only their own findings counted."""
     fixed = bytes([0x1D, 0x03, 0x40, 0x00, fx.FC_ULONG])  # FC_SMFARRAY: no correlations, no findings
     image = fx.build_pe([(fx.carray(element_size=8), [fx.proc([0])]), (fixed, [fx.proc([0])])])
     report = analyze_bytes(image)

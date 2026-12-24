@@ -129,7 +129,7 @@ def test_locate_warns_when_the_scan_cap_is_hit(monkeypatch):
     assert any("scan cap" in w for w in warnings)
 
 
-# --- reviewed improvements (2026-12-23) -----------------------------------------------------------------------
+# --- signature search, exact interface lengths and server routine addresses -----------------------------------
 
 
 def test_iter_signatures_honours_bounds_and_yields_absolute_offsets():

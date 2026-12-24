@@ -181,7 +181,7 @@ def _resolve_ndr20(pe: PeFile, interface_va: int,
             unread += 1
             continue
         value = entry[0] | (entry[1] << 8)
-        if value >= len(proc_bytes):  # the entries index the PROC format string only
+        if value >= len(proc_bytes):  # the entries index the procedure format string only
             unread += 1
         offsets.append(value)
     if unread >= len(offsets):  # not one usable entry: the chain was not really resolved
@@ -233,7 +233,7 @@ def locate(pe: PeFile, tick: Optional[Callable[[], None]] = None,
 
     When ``warnings`` is given, a hit of the per-section scan cap or the interface
     cap appends an explanatory, non-silent note to it (the caps never drop data
-    without a record): see the suite no-silent-truncation rule.
+    without a record).
     """
     found: List[LocatedInterface] = []
     seen = set()

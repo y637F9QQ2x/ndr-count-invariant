@@ -26,7 +26,7 @@ MAX_INTERFACES = 4096
 MAX_PROCS = 65536
 MAX_PARAMS = 4096
 MAX_TYPES = 1 << 20
-#: Per-analysis budgets over ALL interfaces together (the per-interface caps above would otherwise multiply).
+#: Per-analysis budgets over all interfaces together (the per-interface caps above would otherwise multiply).
 MAX_TOTAL_TYPES = 1 << 22
 MAX_TOTAL_PROCS = 1 << 20
 #: Hard cap on the characters a rendered report may hold.

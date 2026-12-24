@@ -52,7 +52,7 @@ class PeSection:
 
 
 def _rva_index(sections: Tuple[PeSection, ...]) -> Tuple[List[int], List[int], List[Optional[PeSection]]]:
-    """Disjoint ``[start, end)`` RVA intervals, each owned by the FIRST section (table order) covering it.
+    """Disjoint ``[start, end)`` RVA intervals, each owned by the first section (table order) covering it.
 
     Built with one sweep (O(n log n)), so a lookup is a bisect instead of a scan over every section,
     with exactly the first-match semantics of a linear scan even when crafted sections overlap.

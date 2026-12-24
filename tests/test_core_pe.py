@@ -119,7 +119,7 @@ def test_implausible_section_count_and_table_overflow():
 
 
 def test_section_lookup_matches_a_first_match_linear_scan():
-    """A-A7: the bisect index keeps the table-order first-match semantics, overlapping sections included."""
+    """The bisect index keeps the table-order first-match semantics, overlapping sections included."""
     import random
 
     from ndr_count_invariant.core.pe import PeFile, PeSection

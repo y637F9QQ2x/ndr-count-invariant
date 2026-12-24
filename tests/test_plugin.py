@@ -86,7 +86,7 @@ def test_show_report_can_be_disabled():
 
 
 def test_show_report_setting_matches_the_commands_that_show_one(tmp_path):
-    """D-D2: Export writes JSON and shows no report; the setting and README say so."""
+    """Export writes JSON and shows no report; the setting and README say so."""
     before = len(bn.REPORTS)
     task = ExportTask(_view(), str(tmp_path / "out.json"))
     task.start()
