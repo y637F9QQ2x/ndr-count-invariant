@@ -8,9 +8,10 @@ format string (`__MIDL_ProcFormatString`) and the type format string (`TypeForma
 the `RPC_SERVER_INTERFACE` to `MIDL_SERVER_INFO` to `MIDL_STUB_DESC` pointer chain. This plugin follows that
 chain from the raw PE bytes, decodes the procedures and the type graph their parameters root (including the
 pointees of structure members, pointer layouts and union arms), and for the conformant and varying arrays,
-sized conformant strings and counted structures it reaches it reports where an attacker-settable count or
+sized conformant strings and counted structures it reaches it reports where a client-settable count or
 length can drive an unsafe allocation or copy. The core needs no Binary Ninja analysis: it parses
-the PE file directly, so it can also run over a whole directory of binaries from the orchestrator.
+the PE file directly, so it also runs outside Binary Ninja, for example over a directory of PE files
+through [bn-orchestrator-mcp](https://github.com/y637F9QQ2x/bn-orchestrator-mcp).
 
 ## What it checks
 
@@ -20,19 +21,21 @@ and the array it embeds share one correlation, so the finding is reported once, 
 names the enclosing structure. A top-level correlation also names the procedure parameter it reads, for
 example `(param 2)`.
 
-- **offset-mismatch**: the allocation count and the transmitted length are driven by different
+- `offset-mismatch`: the allocation count and the transmitted length are driven by different
   client-settable fields (the allocation and the copy bound can disagree).
-- **size-multiply-wrap**: `element_size` times a client-settable count can overflow a 32-bit size
+- `size-multiply-wrap`: `element_size` times a client-settable count can overflow a 32-bit size
   computation.
-- **client-length-bound**: a client-settable `length_is` value is used as the transmitted-length copy
+- `client-length-bound`: a client-settable `length_is` value is used as the transmitted-length copy
   bound.
 
-A flag is evidence to review, not proof of a bug. This is the broad NDR count/size unmarshalling bug class;
-accurate public representatives include CVE-2012-1182 (an array sized from a wire count while a different
-field is bounds-checked) and the `NdrConformantArrayUnmarshall` family that allocates from a client-supplied
-conformance count. CVE-2022-26809 is cited only as motivating context for NDR memory safety: its public root
-cause is in the RPC runtime transport and fragment-coalescing path, not in these MIDL format strings, so this
-plugin does not claim to detect it.
+Findings are ranked by severity and element size. Each one is evidence to review and needs manual
+confirmation.
+
+The checks target the NDR count/size unmarshalling bug class. Public examples are CVE-2012-1182 (an array
+sized from a wire count while a different field is bounds-checked) and the `NdrConformantArrayUnmarshall`
+family that allocates from a client-supplied conformance count. CVE-2022-26809 belongs to another class:
+its public root cause lies in the RPC runtime transport and fragment-coalescing path, outside the MIDL
+format strings, and the plugin does not detect it.
 
 ## Installation
 
@@ -80,8 +83,7 @@ Under `Settings > NDR Count-Invariant Checker`:
   relocations have already been applied at a different base is handled through the section table; an image
   with no interface signature in a data section yields no interfaces.
 - The size-multiply-wrap check reports the attack surface (any client-settable count with a multi-byte
-  element), not a proven overflow: a server may still bound the count at runtime. Findings are ranked by
-  severity and element size.
+  element), not a proven overflow: a server may still bound the count at runtime.
 - Correlation descriptors are read in the classic 4-byte layout, the 6-byte new-correlation layout, or the
   16-byte layout with a range (when the procedures also set the range-on-conformance flag), according to the
   procedure extension flags; a range is shown in the finding detail but does not suppress a finding. A
@@ -126,19 +128,19 @@ python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
 
-Core line and branch coverage is held at 90 percent by `fail_under`. Optional, opt-in environment variables
-(skipped by default):
+Core line and branch coverage is held at 90 percent by `fail_under`. Opt-in environment variables (the tests
+they enable are skipped when the variable is unset):
 
 | Variable | Effect |
 | --- | --- |
 | `NDR_COUNT_INVARIANT_PERF` | Also assert the opt-in wall-clock bounds in the fuzz and scale tests. |
 | `NDR_COUNT_INVARIANT_SAMPLES` | Directory of real Windows PE samples to analyse as an extra smoke test. |
-| `BN_PYTHON_API` | Directory that contains `binaryninja/` to check the fake API against a real install. |
+| `BN_PYTHON_API` | Directory that contains `binaryninja/` to check the stand-in API against a real install. |
 
 ## License
 
 Third-party notices: the release workflow is Vector 35's sample-plugin workflow, kept under
-`.github/PROVENANCE.md`; the offline Binary Ninja API stub used by the tests is described under
+`.github/PROVENANCE.md`; the stand-in Binary Ninja API used by the tests is described under
 `tests/fake_binaryninja/PROVENANCE.md`. Both record the upstream MIT license and that this project is not
 affiliated with or endorsed by Vector 35.
 
