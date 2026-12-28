@@ -25,7 +25,7 @@ from .model import ArrayType, Correlation, Procedure, ProcParam, SimpleType, Str
 
 __all__ = [
     "CORR_SIZES", "ByteReader", "TypeDecoder", "array_fcs", "base_size", "corr_size_for", "decode_proc", "fc_name", "is_array_fc", "is_base_fc",
-    "is_struct_fc", "read_correlation", "scan_records", "struct_fcs",
+    "is_struct_fc", "plausible_correlation", "plausible_record", "read_correlation", "scan_records", "struct_fcs",
 ]
 
 #: Format characters 0x00..0x5c in order (ndrtypes.h FORMAT_CHARACTER enum, contiguous run).
@@ -229,9 +229,13 @@ class TypeDecoder:
     """
 
     def __init__(self, data, robust: bool, limit: Optional[int] = None,
-                 tick: Optional[Callable[[], None]] = None, corr_size: Optional[int] = None) -> None:
+                 tick: Optional[Callable[[], None]] = None, corr_size: Optional[int] = None,
+                 pointer_size: int = 0) -> None:
         self.data = data
         self.robust = robust
+        #: Bytes of a pointer (and of ``__int3264``) in the image's memory layout: 8 in a 64-bit image, 4 in a
+        #: 32-bit one, 0 when unknown.  An array of pointers allocates this many bytes per element.
+        self.pointer_size = pointer_size if pointer_size in (4, 8) else 0
         #: Correlation-descriptor length in bytes (4, 6 or 16); derived from ``robust`` unless given.
         self.corr_size = corr_size if corr_size in CORR_SIZES else corr_size_for(robust)
         self._seen: Dict[int, object] = {}
@@ -440,9 +444,11 @@ class TypeDecoder:
             return getattr(inner, "fc", name), getattr(inner, "size", 0)
         if name in ("FC_RP", "FC_UP", "FC_OP", "FC_FP"):
             self._follow(reader.pos, depth, offset)  # an array of pointers: the pointees can hold counted types
-            return name, 0
+            return name, self.pointer_size  # one element is one pointer in memory (0 when the bitness is unknown)
         if name == "FC_POINTER":
             return name, 0
+        if name in ("FC_INT3264", "FC_UINT3264") and self.pointer_size:
+            return name, self.pointer_size  # __int3264 is pointer-sized in memory
         return name, base_size(name)
 
     def _pointer(self, name: str, offset: int, reader: ByteReader, depth: int):
@@ -625,12 +631,61 @@ def decode_proc(data, offset: int, is64: bool) -> Procedure:
 def scan_records(data, robust: bool) -> Iterator[int]:
     """Offsets in a type format string where an array or conformant/complex struct opcode begins.
 
-    A best-effort secondary source used when no procedure roots decode: it yields
-    every offset whose format character is an array or counted-struct opcode.  The
-    caller decodes and validates each before trusting it.
+    A best-effort secondary source used when no procedure of an interface decodes: it
+    yields every offset whose format character is an array or counted-struct opcode
+    and whose next byte is a valid alignment (0, 1, 3 or 7: every array and struct
+    record carries one there).  A byte that fails that test cannot start a record.
+    The caller decodes and validates each candidate before trusting it.
     """
     limit = min(len(data), MAX_TYPES)
     for pos in range(limit):
         name = fc_name(data[pos])
         if name in _ARRAY_FCS or name in _STRUCT_FCS:
-            yield pos
+            if pos + 1 < len(data) and data[pos + 1] in _RECORD_ALIGNMENTS:
+                yield pos
+
+
+#: The alignment byte of an array or struct record: the alignment minus one (1, 2, 4 or 8 bytes).
+_RECORD_ALIGNMENTS = (0, 1, 3, 7)
+
+
+def plausible_correlation(corr: Optional[Correlation]) -> bool:
+    """True when a decoded correlation descriptor could have been written by MIDL.
+
+    A known correlation kind is required; a field-driven one must read an integer base type
+    (``FC_BYTE`` .. ``FC_ULONG``, ``FC_HYPER``, ``FC_ENUM16``/``FC_ENUM32``).
+    Used to reject byte-scan candidates; ``None`` (no descriptor) is plausible.
+    """
+    if corr is None:
+        return True
+    if corr.kind.startswith("unknown"):
+        return False
+    if corr.kind == "constant":
+        return True
+    return corr.value_fc in _CORR_VALUE_FCS
+
+
+def plausible_record(data, record) -> bool:
+    """True when a decoded array/struct record passes the structural checks MIDL output always meets.
+
+    The byte after the opcode is a valid alignment (sized strings carry ``FC_STRING_SIZED`` there
+    instead) and every correlation descriptor is :func:`plausible_correlation`.  Used to reject
+    byte-scan candidates that are not record starts; it cannot prove a candidate is a real record.
+    """
+    if not isinstance(record, (ArrayType, StructType)):
+        return False
+    offset = record.offset
+    if not 0 <= offset < len(data) - 1:
+        return False
+    second = data[offset + 1]
+    if record.fc in _ARRAY_FCS or record.fc in _STRUCT_FCS:
+        if second not in _RECORD_ALIGNMENTS:
+            return False
+    elif second != FC_STRING_SIZED:
+        return False
+    return plausible_correlation(record.conformance) and plausible_correlation(record.variance)
+
+
+#: Format characters a field-driven correlation can read: the integer base types its 4-bit field can name.
+_CORR_VALUE_FCS = ("FC_BYTE", "FC_CHAR", "FC_SMALL", "FC_USMALL", "FC_WCHAR", "FC_SHORT", "FC_USHORT", "FC_LONG",
+                   "FC_ULONG", "FC_HYPER", "FC_ENUM16", "FC_ENUM32")

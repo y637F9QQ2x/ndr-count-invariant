@@ -109,9 +109,23 @@ def _stack_params(params: Tuple[ProcParam, ...]) -> Dict[int, int]:
     return out
 
 
+#: Appended to every finding of the type-string scan: whether a procedure can reach that record is unknown.
+SCAN_NOTE = ("; undecided, because the record was found by the type-string scan and no decoded procedure "
+             "parameter reaches it")
+
+
+def _scan_marked(found: List[Finding], scanned: bool) -> List[Finding]:
+    return [replace(f, detail=f.detail + SCAN_NOTE) for f in found] if scanned else found
+
+
 def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: int, start: int,
-             acc: _Accumulator, interface_offset: int = -1, params: Tuple[ProcParam, ...] = ()) -> None:
+             acc: _Accumulator, interface_offset: int = -1, params: Tuple[ProcParam, ...] = (),
+             scanned: bool = False) -> None:
     """Run the invariants over every array/struct the decoder produced since index ``start``.
+
+    ``scanned`` marks records of the type-string scan: a record that fails
+    :func:`~.fmt.plausible_record` is not a MIDL record start and yields nothing, and the
+    findings of the others carry :data:`SCAN_NOTE`.
 
     A counted struct whose embedded array description decoded is not reported on its own when
     the array's finding names it: the array carries the same correlations, so its finding stands
@@ -120,6 +134,8 @@ def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: in
     """
     stack = _stack_params(params) if params else None
     for record in decoder.counted[start:]:
+        if scanned and not fmt.plausible_record(decoder.data, record):
+            continue
         if isinstance(record, ArrayType):
             found = invariants.array_findings(record, uuid, proc_num, param_index, stack_params=stack)
             enclosing = decoder.enclosing.get(record.offset)
@@ -127,13 +143,13 @@ def _collect(decoder: fmt.TypeDecoder, uuid: str, proc_num: int, param_index: in
                 suffix = f" (embedded in {enclosing[0]} at type offset {enclosing[1]:#x})"
                 found = [replace(f, detail=f.detail + suffix) for f in found]
                 acc.named.add((interface_offset, uuid, record.offset, enclosing))
-            acc.add(uuid, found, interface_offset)
+            acc.add(uuid, _scan_marked(found, scanned), interface_offset)
         elif isinstance(record, StructType):
             if (record.array_offset >= 0
                     and (interface_offset, uuid, record.array_offset, (record.fc, record.offset)) in acc.named):
                 continue  # reported once, through its embedded array record
-            acc.add(uuid, invariants.struct_findings(record, uuid, proc_num, param_index, stack_params=stack),
-                    interface_offset)
+            found = invariants.struct_findings(record, uuid, proc_num, param_index, stack_params=stack)
+            acc.add(uuid, _scan_marked(found, scanned), interface_offset)
 
 
 def _cap_note(warnings: Optional[List[str]], uuid: str, reasons: set, hits: int, what: str) -> None:
@@ -185,9 +201,9 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
     robust = any(proc.has_new_corr for proc in procs)
     # One type format string has one descriptor layout: 16 bytes once range-on-conformance is in use.
     corr_size = fmt.corr_size_for(robust, any(p.has_new_corr and p.has_range_on_conformance for p in procs))
+    pointer_size = 8 if is64 else 4
     decoder = fmt.TypeDecoder(located.type_string, robust, budget.types if budget is not None else None, tick,
-                              corr_size)
-    rooted = False
+                              corr_size, pointer_size)
     roots = failed_roots = cap_hits = 0
     cap_reasons: set = set()
     stopped = False
@@ -212,7 +228,6 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
             except LimitError as exc:
                 cap_hits += 1
                 cap_reasons.add(exc.message)
-                rooted = True
                 _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
                 continue
             except ParseError:
@@ -221,7 +236,6 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
                 # a later root that reaches them gets the memo, so report them now or never.
                 _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
                 continue
-            rooted = True
             _collect(decoder, uuid, proc.proc_num, param.index, before, acc, where, proc.params)
     _cap_note(warnings, uuid, cap_reasons, cap_hits, "parameter roots")
     if failed_procs or failed_roots:
@@ -230,12 +244,16 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
     _incomplete_note(warnings, uuid, decoder)
     if budget is not None:
         budget.types -= decoder.records
-    if not rooted and options.scan_fallback:
+    # The scan stands in for procedures that could not be decoded.  When procedures did decode, their
+    # parameters are the whole reachable type graph (possibly empty, when every parameter is a base type):
+    # one type format string serves every interface of the stub, so scanning it would report records this
+    # interface never uses.
+    if not procs and options.scan_fallback:
         if len(located.type_string) > MAX_TYPES:
             _note(warnings, f"interface {uuid}: the type format string is longer than the "
                             f"{MAX_TYPES}-byte scan cap; at least that many bytes were scanned")
         scan_decoder = fmt.TypeDecoder(located.type_string, robust, budget.types if budget is not None else None,
-                                       tick, corr_size)
+                                       tick, corr_size, pointer_size)
         scan_hits = scan_failed = 0
         scan_reasons: set = set()
         for offset in fmt.scan_records(located.type_string, robust):
@@ -251,13 +269,13 @@ def _analyze_interface(located: LocatedInterface, is64: bool, options: AnalysisO
             except LimitError as exc:
                 scan_hits += 1
                 scan_reasons.add(exc.message)
-                _collect(scan_decoder, uuid, 0, -1, before, acc, where)
+                _collect(scan_decoder, uuid, 0, -1, before, acc, where, scanned=True)
                 continue
             except ParseError:
                 scan_failed += 1
-                _collect(scan_decoder, uuid, 0, -1, before, acc, where)  # its completed records, as above
+                _collect(scan_decoder, uuid, 0, -1, before, acc, where, scanned=True)  # its completed records
                 continue
-            _collect(scan_decoder, uuid, 0, -1, before, acc, where)
+            _collect(scan_decoder, uuid, 0, -1, before, acc, where, scanned=True)
         _cap_note(warnings, uuid, scan_reasons, scan_hits, "scanned type records")
         if scan_failed:
             _note(warnings, f"interface {uuid}: {scan_failed} candidate records of the type-string scan could not "

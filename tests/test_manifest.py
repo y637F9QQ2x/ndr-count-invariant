@@ -88,7 +88,7 @@ def test_name_and_description(manifest):
     name = manifest["name"]
     assert name == "NDR Count-Invariant Checker" and 1 <= len(name) <= 64
     assert not [word for word in FORBIDDEN_NAME_WORDS if word in name.lower()]
-    assert manifest["description"] == "Flag NDR count and size invariant violations"
+    assert manifest["description"] == "Flag NDR count and size patterns for review"
     assert 0 < len(manifest["description"]) <= 50 and "\n" not in manifest["description"]
 
 

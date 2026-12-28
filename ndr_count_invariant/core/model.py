@@ -188,9 +188,14 @@ class Finding:
     #: File offset of the exact located interface the finding came from (-1 when not tied to one).
     interface_offset: int = -1
 
-    def sort_key(self) -> Tuple[int, int, int, int]:
+    def sort_key(self) -> Tuple[int, int, int, int, int]:
+        """Findings reached from a procedure parameter first, then by severity and element size.
+
+        A type-string scan finding (``param_index`` -1) has no proven reachability, so it ranks after
+        every reached finding whatever its severity.
+        """
         order = {"high": 0, "medium": 1, "low": 2}.get(self.severity, 3)
-        return (order, -self.element_size, self.proc_num, self.type_offset)
+        return (1 if self.param_index < 0 else 0, order, -self.element_size, self.proc_num, self.type_offset)
 
 
 @dataclass(frozen=True)
